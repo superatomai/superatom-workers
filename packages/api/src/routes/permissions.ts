@@ -313,10 +313,11 @@ async function usesPlatform(db: Database, principalType: string, principalId: st
 }
 
 /**
- * The sharing role a request gives: `objectRoleId` (built-in or this org's own),
- * or a `level` naming a built-in (view, edit, manage). Refused when it is not
- * available on this kind of object, carries an action the sharer lacks, or
- * gives more than View to someone who does not use the platform.
+ * The access level a request gives: one of the built-in Viewer, Editor and
+ * Manager, by `objectRoleId` or by `level` (view, edit, manage). An org's own
+ * (custom) levels are no longer given; shares saved with one keep working.
+ * Refused when it carries an action the sharer lacks, or gives more than View
+ * to someone who does not use the platform.
  */
 async function chosenRole(
   db: any,
@@ -328,9 +329,8 @@ async function chosenRole(
   let roleId: string | undefined;
   if (roleValue !== undefined) {
     if (typeof roleValue !== "string" || !UUID_RE.test(roleValue)) return { ok: false, error: "Invalid objectRoleId" };
-    const [row] = await db.select({ id: objectRoles.id }).from(objectRoles).where(and(
-      eq(objectRoles.id, roleValue), or(isNull(objectRoles.orgId), eq(objectRoles.orgId, target.orgId)),
-    )).limit(1);
+    const [row] = await db.select({ id: objectRoles.id }).from(objectRoles)
+      .where(and(eq(objectRoles.id, roleValue), isNull(objectRoles.orgId))).limit(1);
     roleId = row?.id;
   } else {
     const level = parseGrantLevel(levelValue);
@@ -340,7 +340,7 @@ async function chosenRole(
     roleId = row?.id;
   }
   const role = roleId ? (await sharingRolesById(db, [roleId])).get(roleId) : undefined;
-  if (!role || (role.objectType && role.objectType !== target.object.type)) return { ok: false, error: "Object role not available for this object" };
+  if (!role) return { ok: false, error: "Access level must be Viewer, Editor or Manager" };
   if (role.actions.some((action) => !target.actions.includes(action))) return { ok: false, error: "Cannot grant actions you do not have" };
   const beyondView = role.actions.some((action) => action !== "view");
   if (beyondView && !(await usesPlatform(db, principal.type, principal.id))) {

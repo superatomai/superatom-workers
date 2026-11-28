@@ -3,8 +3,8 @@ import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { emailApiKeys, emailAttachments, emailBranding, emailCampaigns, emailSends, emailUnsubscribes, organizations, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, requireReadWrite, orgScopeGuard } from "../middleware/auth";
-import type { AppContext } from "../lib/project-access";
+import { authMiddleware, hasPermission, requireReadWrite, orgScopeGuard } from "../middleware/auth";
+import { assertProjectAccess, type AppContext } from "../lib/project-access";
 import { checkObject, deleteObject, signObjectUrl } from "../lib/r2-objects";
 import { fromAddress, sendEmail } from "../lib/email";
 import { RESEND_KEY_FORMAT, checkResendKey, encryptKey, orgResendKey } from "../lib/email-keys";
@@ -59,7 +59,7 @@ const ATTACHMENT_EXTENSIONS = [
 type Body = { subject?: unknown; title?: unknown; bodyMarkdown?: unknown; bodyFormat?: unknown; audience?: unknown };
 type CampaignFields = { subject?: string; title?: string | null; bodyMarkdown?: string; bodyFormat?: BodyFormat; audience?: Audience };
 
-/** Validates a create/edit body; a project audience must be a project of this org. */
+/** Validates a create/edit body; a project audience must be a project of this org that the sender may see. */
 async function readCampaign(
   c: AppContext,
   orgId: string,
@@ -90,12 +90,11 @@ async function readCampaign(
     const audience = parseAudience(body.audience);
     if (!audience) return { ok: false, error: "audience is invalid" };
     if (audience.type === "project") {
-      const [p] = await c
-        .get("db")
-        .select({ id: projects.id })
-        .from(projects)
-        .where(and(eq(projects.id, audience.projectId), eq(projects.orgId, orgId)));
-      if (!p) return { ok: false, error: "Project not found in this organization" };
+      // Emailing a project's users is for someone who may see that project.
+      const access = await assertProjectAccess(c, audience.projectId);
+      if (!access.ok) return { ok: false, error: access.error };
+      if (access.orgId !== orgId) return { ok: false, error: "Project not found in this organization" };
+      if (!hasPermission(c, "project.view")) return { ok: false, error: 'Emailing a project\'s users needs "View projects"' };
     }
     value.audience = audience;
   }

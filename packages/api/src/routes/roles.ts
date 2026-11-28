@@ -3,7 +3,7 @@ import { and, count, eq, inArray, isNull, or } from "drizzle-orm";
 import { rolePermissions, roles, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, orgScopeGuard, requireFixed, requirePermission } from "../middleware/auth";
-import { BUILT_IN_ROLES, PERMISSIONS, PERMISSION_CATALOGUE, missingDependency, type BuiltInRole } from "../lib/permissions";
+import { BUILT_IN_ROLES, PERMISSIONS, PERMISSION_CATALOGUE, missingRequirements, type BuiltInRole } from "../lib/permissions";
 import { actorOf, logAccess } from "../lib/access-log";
 import { writeTogether } from "../lib/write-together";
 
@@ -41,7 +41,7 @@ export function checkedPermissions(value: unknown): { ok: true; permissions: str
   const list = [...new Set(value.map(String))];
   const unknown = list.filter((p) => !(PERMISSIONS as readonly string[]).includes(p));
   if (unknown.length) return { ok: false, error: `Unknown permissions: ${unknown.join(", ")}` };
-  const missing = missingDependency(list);
+  const missing = missingRequirements(list);
   if (missing) return { ok: false, error: missing };
   return { ok: true, permissions: list };
 }
@@ -59,8 +59,8 @@ async function customRole(db: any, orgId: string, roleId: string) {
 
 /**
  * GET /orgs/:orgId/roles/catalogue
- * Every permission, grouped by module, with what it allows and whether only an
- * Owner may hold it. What a role screen offers.
+ * Every permission, grouped by module, with what it allows and what it requires
+ * (`requires`, one step). What a role screen offers.
  */
 rolesRouter.get("/catalogue", (c) => c.json({ modules: PERMISSION_CATALOGUE }));
 
@@ -222,7 +222,7 @@ rolesRouter.delete("/:roleId", async (c) => {
     .from(users)
     .where(and(eq(users.roleId, role.id), eq(users.isActive, true)));
   if (Number(n) > 0) {
-    return c.json({ error: `${n} active member(s) have this role. Give them another role first.` }, 409);
+    return c.json({ error: `${n} active user(s) have this role. Give them another role first.` }, 409);
   }
 
   const permissions = (await db.select().from(rolePermissions).where(eq(rolePermissions.roleId, role.id))).map((p) => p.permission);

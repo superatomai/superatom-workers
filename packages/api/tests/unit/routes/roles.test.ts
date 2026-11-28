@@ -4,15 +4,22 @@ import { RESERVED_KEYS, checkedPermissions, keyFrom } from "../../../src/routes/
 
 describe("a custom role's permissions", () => {
   it("accepts known permissions and drops repeats", () => {
-    const got = checkedPermissions(["platform.access", "analytics.view", "dashboard.create", "analytics.view"]);
+    const got = checkedPermissions(["platform.access", "analytics.view", "project.view", "analytics.view"]);
     assert.ok(got.ok);
-    assert.deepEqual(got.ok && got.permissions, ["platform.access", "analytics.view", "dashboard.create"]);
+    assert.deepEqual(got.ok && got.permissions, ["platform.access", "analytics.view", "project.view"]);
   });
 
-  it("refuses any permission without platform access, and names them", () => {
-    const got = checkedPermissions(["dashboard.view", "analytics.export"]);
+  it("refuses any permission without platform access, and names what is missing", () => {
+    const got = checkedPermissions(["analytics.view", "analytics.export"]);
     assert.ok(!got.ok);
-    assert.match(!got.ok ? got.error : "", /dashboard\.view, analytics\.export need platform\.access/);
+    assert.match(!got.ok ? got.error : "", /"See analytics.*" needs "Sign in to the platform"/);
+  });
+
+  it("refuses a permission without what it requires, and accepts it with", () => {
+    const got = checkedPermissions(["platform.access", "dashboard.create"]);
+    assert.ok(!got.ok);
+    assert.match(!got.ok ? got.error : "", /"Create dashboards" needs "View dashboards", "View projects"/);
+    assert.ok(checkedPermissions(["platform.access", "project.view", "dashboard.view", "dashboard.create"]).ok);
   });
 
   it("accepts none: a role can start empty", () => {
@@ -33,10 +40,10 @@ describe("a custom role's permissions", () => {
     }
   });
 
-  it("refuses a Members action without See members, and accepts it with", () => {
+  it("refuses a user action without See users' details, and accepts it with", () => {
     const got = checkedPermissions(["platform.access", "members.edit"]);
     assert.ok(!got.ok);
-    assert.match(!got.ok ? got.error : "", /members\.edit need members\.view/);
+    assert.match(!got.ok ? got.error : "", /needs "See users' details/);
     assert.ok(checkedPermissions(["platform.access", "members.view", "members.edit"]).ok);
     assert.ok(checkedPermissions(["platform.access", "members.history"]).ok);
   });

@@ -143,7 +143,7 @@ accessRouter.get("/:projectId/access/explain", async (c) => {
   if (!access || !access.actions.includes("share")) return c.json({ error: DENIED }, 403);
   if (!/^[0-9a-f-]{36}$/i.test(userId)) return c.json({ error: "userId must be a user id" }, 400);
   const explained = await explainAccess(db, access.orgId, projectId, userId);
-  if (!explained) return c.json({ error: "Not a member of this organization" }, 404);
+  if (!explained) return c.json({ error: "Not a user of this organization" }, 404);
   return c.json(explained);
 });
 

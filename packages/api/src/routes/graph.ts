@@ -98,11 +98,11 @@ async function assertAdminOfOrg(c: AppContext, s: Scope, userId: unknown): Promi
     .where(eq(users.id, userId))
     .limit(1);
   if (!u || !u.isActive || u.orgId !== s.orgId) {
-    throw new HttpError(400, "The new owner must be an active member of this organization who can manage the graph");
+    throw new HttpError(400, "The new owner must be an active user of this organization who can manage the graph");
   }
   const { permissions } = await roleAndPermissions(db, u);
   if (!permissions.includes("model.edit")) {
-    throw new HttpError(400, "The new owner must be an active member of this organization who can manage the graph");
+    throw new HttpError(400, "The new owner must be an active user of this organization who can manage the graph");
   }
   return userId;
 }

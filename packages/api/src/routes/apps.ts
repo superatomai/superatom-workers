@@ -291,7 +291,7 @@ appsRouter.put("/apps/:appId/owner", authMiddleware, async (c) => {
     .from(users)
     .where(and(eq(users.id, userId), eq(users.orgId, checked.access.orgId), eq(users.isActive, true)))
     .limit(1);
-  if (!target) return c.json({ error: "The new owner must be an active member of this organization" }, 400);
+  if (!target) return c.json({ error: "The new owner must be an active user of this organization" }, 400);
   // They must be able to reach the app's project, or they would own something they cannot see.
   const targetScope = await scopeOfUser(db, userId);
   if (!targetScope || !(await projectAllowed(db, targetScope, checked.access.app.projectId))) {

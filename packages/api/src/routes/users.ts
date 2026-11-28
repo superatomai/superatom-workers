@@ -17,7 +17,7 @@ import {
   activeOwnersExcept,
   limitsOf,
   mayGrantRole,
-  missingDependency,
+  missingRequirements,
   orgRoleOf,
   recordRoleChange,
   resolveRole,
@@ -184,7 +184,7 @@ async function handOverOwned(
     .from(users)
     .where(and(eq(users.id, to), eq(users.orgId, orgId), eq(users.isActive, true)))
     .limit(1);
-  if (!recipient) return { error: "Their items must go to an active member of this organization", status: 400 };
+  if (!recipient) return { error: "Their items must go to an active user of this organization", status: 400 };
 
   const scope = await scopeOfUser(db, to);
   const unreachable: string[] = [];
@@ -257,7 +257,7 @@ function checkedLimits(value: unknown): { ok: true; limits: string[] } | { ok: f
   const limits = [...new Set(value as string[])];
   const unknown = limits.filter((p) => !(BUILT_IN_ROLES.admin as readonly string[]).includes(p));
   if (unknown.length) return { ok: false, error: `Unknown permissions in limits: ${unknown.join(", ")}` };
-  const missing = missingDependency(BUILT_IN_ROLES.admin.filter((p) => !limits.includes(p)));
+  const missing = missingRequirements(BUILT_IN_ROLES.admin.filter((p) => !limits.includes(p)));
   if (missing) return { ok: false, error: missing };
   return { ok: true, limits };
 }
@@ -348,7 +348,7 @@ usersRouter.post("/", async (c) => {
   }
   // A role carrying people powers is the Owner's to give.
   if (carriesPeoplePowers(resolved.permissions) && !resolved.isSystem && !hasFixed(c, "manageAdmins")) {
-    return c.json({ error: "Only the Owner can give a role that manages members" }, 403);
+    return c.json({ error: "Only the Owner can give a role that manages users" }, 403);
   }
   // No one gives a role carrying more than they hold.
   if (!mayGrantRole(c.get("permissions"), resolved)) {
@@ -369,7 +369,7 @@ usersRouter.post("/", async (c) => {
 
   const checked = checkedConfig(config);
   if (!checked.ok) {
-    return c.json({ error: `config is not valid data access: ${checked.error}` }, 400);
+    return c.json({ error: `The access configuration is not valid: ${checked.error}` }, 400);
   }
 
   // Project scope. Someone limited to some projects creates only limited users;
@@ -669,9 +669,9 @@ usersRouter.put("/:userId", async (c) => {
   if (need("members.data_rules", body.config !== undefined)) {
     return c.json({ error: "Forbidden: requires members.data_rules" }, 403);
   }
-  // Nobody changes their own data rules (as with role and projects).
+  // Nobody changes their own access configuration (as with role and projects).
   if (body.config !== undefined && isSelf && actorRole !== "super_admin") {
-    return c.json({ error: "Cannot change your own data rules" }, 403);
+    return c.json({ error: "Cannot change your own access configuration" }, 403);
   }
 
   // Resolved only after validation below; stays undefined when role is absent
@@ -710,7 +710,7 @@ usersRouter.put("/:userId", async (c) => {
       const current = await resolveRole(db, orgId, target.orgRole);
       const peoplePowers = [requested, current].some((r) => r && !r.isSystem && carriesPeoplePowers(r.permissions));
       if (peoplePowers && !hasFixed(c, "manageAdmins")) {
-        return c.json({ error: "Only the Owner can give or take away a role that manages members" }, 403);
+        return c.json({ error: "Only the Owner can give or take away a role that manages users" }, 403);
       }
       // No one hands out, or strips, more than they hold themselves.
       if (!mayGrantRole(c.get("permissions"), requested) || (current && !mayGrantRole(c.get("permissions"), current))) {
@@ -826,7 +826,7 @@ usersRouter.put("/:userId", async (c) => {
     // `null` is how an admin clears a restriction, so it stays allowed.
     const checked = checkedConfig(body.config);
     if (!checked.ok) {
-      return c.json({ error: `config is not valid data access: ${checked.error}` }, 400);
+      return c.json({ error: `The access configuration is not valid: ${checked.error}` }, 400);
     }
     updates.config = checked.config;
   }

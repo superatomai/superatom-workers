@@ -2,9 +2,10 @@ import { Hono, type Context } from "hono";
 import { eq, and } from "drizzle-orm";
 import { projects, apps, projectMembers, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, requirePermission, hasPermission, orgScopeGuard } from "../middleware/auth";
+import { authMiddleware, requirePermission, hasFixed, hasPermission, orgScopeGuard } from "../middleware/auth";
 import { deleteProject, projectDeleteSteps } from "../lib/project-delete";
-import { allowedProjects, scopeOfRequest } from "../lib/project-scope";
+import { allowedProjects, projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
+import { ADMIN_ROLES } from "../lib/permissions";
 import { actorOf, logAccess } from "../lib/access-log";
 import { callerOf, projectAccess, projectPowers, projectsAccess, projectsSharedWith, type ProjectAccess } from "../lib/objects";
 
@@ -314,10 +315,29 @@ projectsRouter.get("/:projectId/members", async (c) => {
 });
 
 /**
- * POST /orgs/:orgId/projects/:projectId/members — { userId }
- * Add an active member of the organization to the project (project.edit).
+ * Why the caller may not add `userId` to this project or remove them from it,
+ * or null. Choosing who gets into a project is choosing people's projects, so
+ * it needs members.assign (on the routes) and follows the same rules as the
+ * Users page (routes/users.ts): never your own projects, an Admin's or the
+ * Owner's only by the Owner, and only a project you reach yourself.
  */
-projectsRouter.post("/:projectId/members", requirePermission("project.edit"), async (c) => {
+async function projectUserChangeRefused(c: Context<{ Bindings: Env; Variables: AppVariables }>, projectId: string, userId: string): Promise<string | null> {
+  if (userId === c.get("userId")) return "You can't change your own projects";
+  const db = c.get("db");
+  const target = await scopeOfUser(db, userId);
+  if (target && ADMIN_ROLES.includes(target.orgRole ?? "") && !hasFixed(c, "manageAdmins")) {
+    return "Only the Owner can change an Admin's projects";
+  }
+  const me = await scopeOfRequest(c);
+  if (me && !(await projectAllowed(db, me, projectId))) return "You can only add people to projects you reach yourself";
+  return null;
+}
+
+/**
+ * POST /orgs/:orgId/projects/:projectId/members — { userId }
+ * Add an active user of the organization to the project (members.assign).
+ */
+projectsRouter.post("/:projectId/members", requirePermission("members.assign"), async (c) => {
   const db = c.get("db");
   const orgId = c.req.param("orgId")!;
   const projectId = c.req.param("projectId");
@@ -326,39 +346,43 @@ projectsRouter.post("/:projectId/members", requirePermission("project.edit"), as
   const body = await c.req.json<{ userId?: unknown }>().catch(() => ({}) as { userId?: unknown });
   const userId = typeof body.userId === "string" ? body.userId : "";
   if (!UUID_RE.test(userId)) return c.json({ error: "userId must be a valid UUID" }, 400);
+  const refused = await projectUserChangeRefused(c, projectId, userId);
+  if (refused) return c.json({ error: refused }, 403);
   const [user] = await db
     .select({ id: users.id })
     .from(users)
     .where(and(eq(users.id, userId), eq(users.orgId, orgId), eq(users.isActive, true)))
     .limit(1);
-  if (!user) return c.json({ error: "Only an active member of this organization can be added" }, 400);
+  if (!user) return c.json({ error: "Only an active user of this organization can be added" }, 400);
 
   const [added] = await db
     .insert(projectMembers)
     .values({ projectId, userId, addedBy: c.get("userId") })
     .onConflictDoNothing()
     .returning();
-  if (!added) return c.json({ error: "Already a member of this project" }, 409);
+  if (!added) return c.json({ error: "This user is already in this project" }, 409);
   await logAccess(db, { orgId, actorId: actorOf(c), action: "project.member_added", target: { type: "project", id: projectId }, subjectId: userId });
   return c.json(added, 201);
 });
 
 /**
  * DELETE /orgs/:orgId/projects/:projectId/members/:userId
- * Remove someone from the project (project.edit). What was shared with the
+ * Remove someone from the project (members.assign). What was shared with the
  * project no longer reaches them.
  */
-projectsRouter.delete("/:projectId/members/:userId", requirePermission("project.edit"), async (c) => {
+projectsRouter.delete("/:projectId/members/:userId", requirePermission("members.assign"), async (c) => {
   const db = c.get("db");
   const orgId = c.req.param("orgId")!;
   const projectId = c.req.param("projectId");
   if (!(await projectOfOrg(c, orgId, projectId))) return c.json({ error: "Project not found" }, 404);
+  const refused = await projectUserChangeRefused(c, projectId, c.req.param("userId"));
+  if (refused) return c.json({ error: refused }, 403);
 
   const [removed] = await db
     .delete(projectMembers)
     .where(and(eq(projectMembers.projectId, projectId), eq(projectMembers.userId, c.req.param("userId"))))
     .returning();
-  if (!removed) return c.json({ error: "Not a member of this project" }, 404);
+  if (!removed) return c.json({ error: "This user is not in this project" }, 404);
   await logAccess(db, { orgId, actorId: actorOf(c), action: "project.member_removed", target: { type: "project", id: projectId }, subjectId: removed.userId });
   return c.json({ message: "Removed from the project" });
 });

@@ -95,10 +95,13 @@ const newApp = async (name, projectId = A) => {
   return r.b.id;
 };
 
-const analystRole = await newRole("Analyst", ["platform.access", "dashboard.view"]);
+// Viewing dashboards requires viewing projects, which requires signing in.
+const analystRole = await newRole("Analyst", ["platform.access", "project.view", "dashboard.view"]);
 // Runtime only: no platform access, so no other permission either (a role holding
 // one without platform access is refused; see "Dependent permissions" below).
 const noPlatformRole = await newRole("No Platform", []);
+// Edits projects but holds no user permissions: may not change who is in a project.
+const projectEditorRole = await newRole("Project Editor", ["platform.access", "project.view", "project.edit"]);
 // A new Admin starts without the people powers (members.*); the Owner ticks
 // them all for admin1 and the limited Admin (limits: []), and leaves admin2 as created.
 const admin1 = await newUser("admin1", "admin", { limits: [] });
@@ -108,6 +111,7 @@ const analyst = await newUser("analyst", analystRole.key);
 // A second platform user (same custom role), for the cases that need a Manager who is not an Admin.
 const curator = await newUser("curator", analystRole.key);
 const noPlatform = await newUser("noplatform", noPlatformRole.key);
+const projectEditor = await newUser("projecteditor", projectEditorRole.key);
 const member = await newUser("member", "member");
 const outsider = await newUser("outsider", "member", { projectScope: "selected", projectIds: [B] });
 const X = await newApp("Revenue");
@@ -151,16 +155,17 @@ await attack("An Admin", "resets another Admin's password", () => call("POST", `
 console.log("\nAn Admin manages people only if the Owner ticked it");
 await attack("An Admin without people powers", "adds a member", () => call("POST", `/orgs/${ORG}/users`, admin2.token, { email: `sim.np.${stamp}@example.com`, name: "NP", password: PASSWORD }), refused);
 await attack("An Admin without people powers", "resets a member's password", () => call("POST", `/orgs/${ORG}/users/${member.id}/password`, admin2.token, { password: "Hijack@12345" }), refused);
-await attack("An Admin without people powers", "reads people's data rules and access history", () => call("GET", `/orgs/${ORG}/users/${member.id}/access-history`, admin2.token), refused);
+await attack("An Admin without people powers", "reads people's access configuration and access history", () => call("GET", `/orgs/${ORG}/users/${member.id}/access-history`, admin2.token), refused);
 await attack("An Admin without people powers", "reads the access log", () => call("GET", `/orgs/${ORG}/access-log`, admin2.token), refused);
 await attack("An Admin", "gives themselves the people powers", () => call("PUT", `/orgs/${ORG}/users/${admin2.id}`, admin2.token, { limits: [] }), refused);
 await attack("An Admin with people powers", "lifts another Admin's limits", () => call("PUT", `/orgs/${ORG}/users/${admin2.id}`, admin1.token, { limits: [] }), refused);
-await attack("An Admin", "changes their own data rules", () => call("PUT", `/orgs/${ORG}/users/${admin1.id}`, admin1.token, { config: null }), refused);
+await attack("An Admin", "changes their own access configuration", () => call("PUT", `/orgs/${ORG}/users/${admin1.id}`, admin1.token, { config: null }), refused);
 
 console.log("\nManaging admins and roles is fixed in code, not a permission");
 await attack("The Owner", "creates a role carrying member management", () => call("POST", `/orgs/${ORG}/roles`, owner.token, { name: `Bad ${stamp}`, permissions: ["members.manage"] }), refused);
 await attack("The Owner", "creates a role carrying role management", () => call("POST", `/orgs/${ORG}/roles`, owner.token, { name: `Bad2 ${stamp}`, permissions: ["roles.manage"] }), refused);
 await attack("An Admin", "creates a custom role", () => call("POST", `/orgs/${ORG}/roles`, admin1.token, { name: `Mine ${stamp}`, permissions: [] }), refused);
+await attack("The Owner", "creates a custom access level (sharing uses Viewer, Editor, Manager only)", () => call("POST", `/orgs/${ORG}/object-roles`, owner.token, { name: `Level ${stamp}`, actions: ["view"] }), refused);
 await attack("A custom role user", "adds a member", () => call("POST", `/orgs/${ORG}/users`, analyst.token, { email: `sim.y.${stamp}@example.com`, name: "Y", password: PASSWORD }), refused);
 await attack("A custom role user", "changes someone's role", () => call("PUT", `/orgs/${ORG}/users/${member.id}`, analyst.token, { role: "admin" }), refused);
 await attack("A custom role user", "adds permissions to their own role", () => call("PUT", `/orgs/${ORG}/roles/${analystRole.id}`, analyst.token, { permissions: ["platform.access", "project.delete"] }), refused);
@@ -174,7 +179,7 @@ await attack(
   { note: "the extra fields were ignored: still a Member" }
 );
 
-console.log("\nDependent permissions: nothing without platform access, no Members action without See members");
+console.log("\nDependent permissions: nothing without platform access, no permission without what it requires");
 // A role the API wrongly accepts is still cleaned up at the end.
 const tryRole = async (name, permissions) => {
   const r = await call("POST", `/orgs/${ORG}/roles`, owner.token, { name: `${name} ${stamp}`, permissions });
@@ -184,7 +189,9 @@ const tryRole = async (name, permissions) => {
 await attack("The Owner", "creates a role with dashboards but no platform access", () => tryRole("NoSignIn", ["dashboard.view"]), refused);
 await attack("The Owner", "creates a role with analytics export but no platform access", () => tryRole("NoSignIn2", ["analytics.view", "analytics.export"]), refused);
 await attack("The Owner", "creates a role that edits members without seeing them", () => tryRole("BlindEdit", ["platform.access", "members.edit"]), refused);
-await attack("The Owner", "creates a role that sets data rules without seeing members", () => tryRole("BlindRules", ["platform.access", "members.data_rules"]), refused);
+await attack("The Owner", "creates a role that sets access configuration without seeing users", () => tryRole("BlindRules", ["platform.access", "members.data_rules"]), refused);
+await attack("The Owner", "creates a role that edits dashboards without viewing them", () => tryRole("BlindDash", ["platform.access", "project.view", "dashboard.edit"]), refused);
+await attack("The Owner", "creates a role that views dashboards without seeing projects", () => tryRole("NoProjects", ["platform.access", "dashboard.view"]), refused);
 await attack("The Owner", "takes platform access out of the analyst role, keeping dashboards", () => call("PUT", `/orgs/${ORG}/roles/${analystRole.id}`, owner.token, { permissions: ["dashboard.view"] }), refused);
 await attack(
   "The Owner",
@@ -230,6 +237,13 @@ await call("DELETE", `/apps/${X}/grants/${orgGrant.id}`, owner.token);
 await attack("An Admin limited to project A", "opens project B", () => call("GET", `/orgs/${ORG}/projects/${B}`, limitedAdmin.token), refused);
 await attack("An Admin limited to project A", "creates someone with every project", () => call("POST", `/orgs/${ORG}/users`, limitedAdmin.token, { email: `sim.z.${stamp}@example.com`, name: "Z", password: PASSWORD, projectScope: "all" }), refused);
 await attack("An Admin limited to project A", "gives someone project B", () => call("PUT", `/orgs/${ORG}/users/${member.id}`, limitedAdmin.token, { projectScope: "selected", projectIds: [B] }), refused);
+
+console.log("\nWho is in a project is choosing people's projects (members.assign), not editing the project");
+await attack("A role that edits projects", "adds someone to a project", () => call("POST", `/orgs/${ORG}/projects/${A}/members`, projectEditor.token, { userId: outsider.id }), refused);
+await attack("A role that edits projects", "removes someone from a project", () => call("DELETE", `/orgs/${ORG}/projects/${B}/members/${outsider.id}`, projectEditor.token), refused);
+await attack("An Admin limited to project A", "adds someone to project B", () => call("POST", `/orgs/${ORG}/projects/${B}/members`, limitedAdmin.token, { userId: member.id }), refused);
+await attack("An Admin limited to project A", "adds themselves to project B", () => call("POST", `/orgs/${ORG}/projects/${B}/members`, limitedAdmin.token, { userId: limitedAdmin.id }), refused);
+await attack("An Admin", "changes another Admin's projects", () => call("POST", `/orgs/${ORG}/projects/${B}/members`, admin1.token, { userId: limitedAdmin.id }), refused);
 
 console.log("\nRoles on a project and its data sources");
 const projectGrant = (await call("POST", `/projects/${A}/grants`, owner.token, { principalType: "user", principalId: analyst.id, level: "view" })).b;

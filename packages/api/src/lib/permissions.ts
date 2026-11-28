@@ -15,13 +15,21 @@ import type { Database } from "../db";
 import { logAccess } from "./access-log";
 import { writeTogether } from "./write-together";
 
-/** The same four actions on every kind of object. */
-const crud = <R extends string>(resource: R, label: string) =>
+/** Every permission needs this one: without signing in, a person only uses the apps shared with them. */
+const SIGN_IN = "platform.access";
+/** What lives inside a project (dashboards, data sources…) needs seeing the projects. */
+const IN_A_PROJECT = "project.view";
+
+/**
+ * The same four actions on every kind of object. Viewing needs `viewNeeds`;
+ * creating, editing and deleting need viewing.
+ */
+const crud = <R extends string>(resource: R, label: string, viewNeeds: string) =>
   [
-    { key: `${resource}.view` as `${R}.view`, label: `View ${label}` },
-    { key: `${resource}.create` as `${R}.create`, label: `Create ${label}` },
-    { key: `${resource}.edit` as `${R}.edit`, label: `Edit ${label}` },
-    { key: `${resource}.delete` as `${R}.delete`, label: `Delete ${label}` },
+    { key: `${resource}.view` as `${R}.view`, label: `View ${label}`, requires: [viewNeeds] },
+    { key: `${resource}.create` as `${R}.create`, label: `Create ${label}`, requires: [`${resource}.view`] },
+    { key: `${resource}.edit` as `${R}.edit`, label: `Edit ${label}`, requires: [`${resource}.view`] },
+    { key: `${resource}.delete` as `${R}.delete`, label: `Delete ${label}`, requires: [`${resource}.view`] },
   ] as const;
 
 /**
@@ -36,80 +44,88 @@ const crud = <R extends string>(resource: R, label: string) =>
  * Deliberately NOT here, and so never part of any role: managing admins and
  * roles, and the organization's settings and SSO. Those are fixed to the Owner
  * (and Admins, for org settings) in code (see FIXED below).
+ *
+ * `requires` lists what a permission needs to mean anything, one step only:
+ * "Edit dashboards" needs "View dashboards", which needs "View projects", which
+ * needs "Sign in to the platform". `requirementsOf` follows the chain. A role
+ * must hold everything its permissions require; the role screen ticks it for you.
  */
 export const PERMISSION_CATALOGUE = [
   {
     module: "platform",
     label: "Platform",
-    permissions: [{ key: "platform.access", label: "Sign in to the platform" }],
+    permissions: [{ key: "platform.access", label: "Sign in to the platform", requires: [] }],
   },
   {
     module: "members",
-    label: "Members",
+    label: "Users",
     permissions: [
-      { key: "members.view", label: "See members' details: data rules, external roles and access history" },
-      { key: "members.history", label: "See the access log: who gave or took away whose access, and when" },
-      { key: "members.create", label: "Add members" },
-      { key: "members.edit", label: "Change members' name and email, deactivate and reactivate them" },
-      { key: "members.assign", label: "Give members a role and choose their projects" },
-      { key: "members.data_rules", label: "Set members' data access rules" },
-      { key: "members.reset_password", label: "Reset members' passwords" },
+      { key: "members.view", label: "See users' details: access configuration, external roles and access history", requires: [SIGN_IN] },
+      { key: "members.history", label: "See the access log: who gave or took away whose access, and when", requires: [SIGN_IN] },
+      { key: "members.create", label: "Add users", requires: ["members.view"] },
+      { key: "members.edit", label: "Change users' name and email, deactivate and reactivate them", requires: ["members.view"] },
+      { key: "members.assign", label: "Give users a role and choose their projects", requires: ["members.view"] },
+      { key: "members.data_rules", label: "Set users' access configuration", requires: ["members.view"] },
+      { key: "members.reset_password", label: "Reset users' passwords", requires: ["members.view"] },
     ],
   },
-  { module: "projects", label: "Projects", permissions: crud("project", "projects") },
-  { module: "sources", label: "Data sources", permissions: crud("source", "data sources") },
-  { module: "dashboards", label: "Dashboards", permissions: crud("dashboard", "dashboards") },
-  { module: "reports", label: "Reports", permissions: crud("report", "reports") },
-  { module: "agents", label: "Chat agents", permissions: crud("agent", "chat agents") },
-  { module: "apps", label: "Apps", permissions: crud("app", "mobile apps") },
+  { module: "projects", label: "Projects", permissions: crud("project", "projects", SIGN_IN) },
+  { module: "sources", label: "Data sources", permissions: crud("source", "data sources", IN_A_PROJECT) },
+  { module: "dashboards", label: "Dashboards", permissions: crud("dashboard", "dashboards", IN_A_PROJECT) },
+  { module: "reports", label: "Reports", permissions: crud("report", "reports", IN_A_PROJECT) },
+  { module: "agents", label: "Chat agents", permissions: crud("agent", "chat agents", IN_A_PROJECT) },
+  { module: "apps", label: "Apps", permissions: crud("app", "mobile apps", IN_A_PROJECT) },
   {
     module: "model",
     label: "Data model",
     permissions: [
-      { key: "model.view", label: "View the data model (graph, concepts, intents)" },
-      { key: "model.edit", label: "Edit, review and publish the data model" },
+      { key: "model.view", label: "View the data model (graph, concepts, intents)", requires: [IN_A_PROJECT] },
+      { key: "model.edit", label: "Edit, review and publish the data model", requires: ["model.view"] },
     ],
   },
   {
     module: "design",
     label: "Design system",
     permissions: [
-      { key: "design.view", label: "View the design system" },
-      { key: "design.edit", label: "Edit the design system" },
+      { key: "design.view", label: "View the design system", requires: [IN_A_PROJECT] },
+      { key: "design.edit", label: "Edit the design system", requires: ["design.view"] },
     ],
   },
   {
     module: "releases",
     label: "Programs and updates",
     permissions: [
-      { key: "program.view", label: "View dashboard programs" },
-      { key: "program.publish", label: "Publish, unpublish and pin dashboard programs" },
-      { key: "update.view", label: "View the project's engine updates" },
-      { key: "update.apply", label: "Update the project's engine servers" },
+      { key: "program.view", label: "View dashboard programs", requires: [IN_A_PROJECT] },
+      { key: "program.publish", label: "Publish, unpublish and pin dashboard programs", requires: ["program.view"] },
+      { key: "update.view", label: "View the project's engine updates", requires: [IN_A_PROJECT] },
+      { key: "update.apply", label: "Update the project's engine servers", requires: ["update.view"] },
     ],
   },
   {
     module: "feedback",
     label: "Feedback",
     permissions: [
-      { key: "feedback.view", label: "View feedback" },
-      { key: "feedback.triage", label: "Set feedback resolutions" },
+      { key: "feedback.view", label: "View feedback", requires: [IN_A_PROJECT] },
+      { key: "feedback.triage", label: "Set feedback resolutions", requires: ["feedback.view"] },
     ],
   },
   {
+    // Organization-wide reports (a project is only a filter), so no project needed.
     module: "analytics",
     label: "Analytics",
     permissions: [
-      { key: "analytics.view", label: "See analytics, usage and checklist reports" },
-      { key: "analytics.export", label: "Export analytics" },
+      { key: "analytics.view", label: "See analytics, usage and checklist reports", requires: [SIGN_IN] },
+      { key: "analytics.export", label: "Export analytics", requires: ["analytics.view"] },
     ],
   },
   {
+    // Emails belong to the organization. One sent to a project's users also needs
+    // that project; routes/emails.ts checks it, as it depends on the project picked.
     module: "emails",
     label: "Emails",
     permissions: [
-      { key: "email.view", label: "View organization emails" },
-      { key: "email.send", label: "Write, schedule and send organization emails" },
+      { key: "email.view", label: "View organization emails", requires: [SIGN_IN] },
+      { key: "email.send", label: "Write, schedule and send organization emails", requires: ["email.view"] },
     ],
   },
 ] as const;
@@ -163,40 +179,49 @@ export const BUILT_IN_ROLES: Record<BuiltInRole, readonly Permission[]> = {
 /** The people powers: what a new Admin starts WITHOUT, until the Owner ticks them. */
 export const PEOPLE_PERMISSIONS = PERMISSIONS.filter((p) => p.startsWith("members.")) as Permission[];
 
-/**
- * Members actions that need "See members" (members.view): nobody adds, changes,
- * deactivates, gives roles to, sets data rules for or resets the password of
- * people whose details they cannot see. The access log (members.history) stands
- * on its own.
- */
-export const NEEDS_MEMBERS_VIEW: readonly Permission[] = [
-  "members.create", "members.edit", "members.assign", "members.data_rules", "members.reset_password",
-];
+type CatalogueEntry = { key: string; label: string; requires: readonly string[] };
+const ALL_PERMISSIONS = PERMISSION_CATALOGUE.flatMap((m): readonly CatalogueEntry[] => m.permissions);
+const LABEL = new Map(ALL_PERMISSIONS.map((p) => [p.key, p.label]));
+const REQUIRES = new Map(ALL_PERMISSIONS.map((p) => [p.key, p.requires]));
 
 /**
- * Why a set of permissions is incomplete, or null:
- * - anything without platform.access: without signing in to the platform, a
- *   person only uses the apps shared with them, so no other permission means anything;
- * - a Members action without members.view.
+ * Everything a permission needs, following the chain:
+ * dashboard.edit → dashboard.view, project.view, platform.access.
  */
-export function missingDependency(held: readonly string[]): string | null {
-  if (!held.includes("platform.access")) {
-    const orphans = held.filter((p) => p !== "platform.access");
-    if (orphans.length) return `${orphans.join(", ")} need platform.access (Sign in to the platform)`;
-  }
-  if (held.includes("members.view")) return null;
-  const orphans = NEEDS_MEMBERS_VIEW.filter((p) => held.includes(p));
-  return orphans.length ? `${orphans.join(", ")} need members.view (See members)` : null;
+export function requirementsOf(permission: string): string[] {
+  const found = new Set<string>();
+  const visit = (key: string) => {
+    for (const needed of REQUIRES.get(key) ?? []) {
+      if (!found.has(needed)) {
+        found.add(needed);
+        visit(needed);
+      }
+    }
+  };
+  visit(permission);
+  return [...found];
 }
 
 /**
- * Drops what a missing dependency makes meaningless (a role or limits saved
- * before the rules): everything without platform.access, Members actions
- * without members.view.
+ * Why a set of permissions is incomplete, or null. For example:
+ * `"Edit dashboards" needs "View dashboards", "View projects"`.
  */
-function withDependencies(held: Permission[]): Permission[] {
-  if (!held.includes("platform.access")) return [];
-  return held.includes("members.view") ? held : held.filter((p) => !NEEDS_MEMBERS_VIEW.includes(p));
+export function missingRequirements(held: readonly string[]): string | null {
+  const problems = held.flatMap((permission) => {
+    const missing = requirementsOf(permission).filter((needed) => !held.includes(needed));
+    if (!missing.length) return [];
+    const name = (key: string) => `"${LABEL.get(key) ?? key}"`;
+    return [`${name(permission)} needs ${missing.map(name).join(", ")}`];
+  });
+  return problems.length ? problems.join("; ") : null;
+}
+
+/**
+ * Only the permissions whose requirements are all held. A role saved before the
+ * rules may hold one without what it needs: it grants nothing.
+ */
+function withRequirementsMet(held: Permission[]): Permission[] {
+  return held.filter((permission) => requirementsOf(permission).every((needed) => held.includes(needed as Permission)));
 }
 
 /** Roles that manage other members; only the Owner gives, changes or removes them. */
@@ -255,11 +280,11 @@ export function permissionsOf(user: {
   if (!user.roleKey || user.roleIsSystem) {
     const builtIn = [...(BUILT_IN_ROLES[key as BuiltInRole] ?? [])];
     // Limits only narrow an Admin; an Owner always holds everything.
-    return key === "admin" && user.limits?.length ? withDependencies(builtIn.filter((p) => !user.limits!.includes(p))) : builtIn;
+    return key === "admin" && user.limits?.length ? withRequirementsMet(builtIn.filter((p) => !user.limits!.includes(p))) : builtIn;
   }
   // Only what is still in the catalogue: a permission renamed or retired since
   // the role was saved grants nothing.
-  return withDependencies((user.customPermissions ?? []).filter((p): p is Permission => (PERMISSIONS as readonly string[]).includes(p)));
+  return withRequirementsMet((user.customPermissions ?? []).filter((p): p is Permission => (PERMISSIONS as readonly string[]).includes(p)));
 }
 
 /** The `users.role` value an organization role is stored with. */

@@ -7,13 +7,13 @@ import {
   PEOPLE_PERMISSIONS,
   PERMISSIONS,
   PERMISSION_CATALOGUE,
-  NEEDS_MEMBERS_VIEW,
   hasFixedPower,
   mayGrantRole,
-  missingDependency,
+  missingRequirements,
   orgRoleOf,
   parseOrgRole,
   permissionsOf,
+  requirementsOf,
   roleKindFor,
 } from "../../../src/lib/permissions";
 
@@ -89,16 +89,65 @@ describe("per-person limits", () => {
   });
 });
 
-describe("Everything needs Sign in to the platform", () => {
-  it("names what is held without platform access", () => {
-    assert.match(missingDependency(["dashboard.view", "analytics.export"]) ?? "", /dashboard\.view, analytics\.export need platform\.access/);
-    assert.match(missingDependency(["members.view"]) ?? "", /need platform\.access/);
+describe("what each permission requires", () => {
+  const all = PERMISSION_CATALOGUE.flatMap((m) => m.permissions as readonly { key: string; requires: readonly string[] }[]);
+
+  it("names only real permissions", () => {
+    for (const p of all) {
+      for (const needed of p.requires) assert.ok((PERMISSIONS as readonly string[]).includes(needed), `${p.key} requires unknown ${needed}`);
+    }
   });
 
-  it("accepts nothing at all (a runtime-only role), and platform access alone", () => {
-    assert.equal(missingDependency([]), null);
-    assert.equal(missingDependency(["platform.access"]), null);
+  it("never loops back to the permission itself", () => {
+    for (const p of PERMISSIONS) assert.ok(!requirementsOf(p).includes(p), `${p} requires itself`);
   });
+
+  it("leads every permission back to Sign in to the platform", () => {
+    for (const p of PERMISSIONS) if (p !== "platform.access") assert.ok(requirementsOf(p).includes("platform.access"), p);
+  });
+
+  it("follows the chain: editing dashboards needs viewing them, viewing projects and signing in", () => {
+    assert.deepEqual(requirementsOf("dashboard.edit").sort(), ["dashboard.view", "platform.access", "project.view"]);
+    assert.deepEqual(requirementsOf("email.send").sort(), ["email.view", "platform.access"]);
+    assert.deepEqual(requirementsOf("platform.access"), []);
+  });
+
+  it("is met by the Owner's and the Admin's own permissions", () => {
+    assert.equal(missingRequirements(BUILT_IN_ROLES.owner), null);
+    assert.equal(missingRequirements(BUILT_IN_ROLES.admin), null);
+  });
+
+  it("names what is missing, or nothing when the set is whole", () => {
+    assert.equal(missingRequirements([]), null);
+    assert.equal(missingRequirements(["platform.access"]), null);
+    assert.equal(missingRequirements(["platform.access", "project.view", "dashboard.view", "dashboard.edit"]), null);
+    assert.equal(
+      missingRequirements(["platform.access", "dashboard.edit"]),
+      '"Edit dashboards" needs "View dashboards", "View projects"'
+    );
+    assert.match(missingRequirements(["members.edit"]) ?? "", /"Change users' name and email.*" needs "See users' details.*", "Sign in to the platform"/);
+  });
+
+  it("a role saved before the rules grants nothing for a permission missing what it needs", () => {
+    const got = permissionsOf({
+      role: "member",
+      roleKey: "lead",
+      roleIsSystem: false,
+      customPermissions: ["platform.access", "dashboard.edit", "members.edit", "members.history", "project.view", "source.view"],
+    });
+    assert.deepEqual(got.sort(), ["members.history", "platform.access", "project.view", "source.view"]);
+  });
+
+  it("an Admin limited out of See users' details keeps no user action that needs it", () => {
+    const admin = permissionsOf({ role: "org_admin", roleKey: "admin", roleIsSystem: true, limits: ["members.view"] });
+    for (const p of PEOPLE_PERMISSIONS) {
+      if (requirementsOf(p).includes("members.view")) assert.ok(!admin.includes(p), p);
+    }
+    assert.ok(admin.includes("members.history") && admin.includes("project.create"));
+  });
+});
+
+describe("Everything needs Sign in to the platform", () => {
 
   it("a custom role saved without platform access grants nothing, closing the routes that skip that check", () => {
     const got = permissionsOf({
@@ -117,32 +166,6 @@ describe("Everything needs Sign in to the platform", () => {
   it("never touches the Owner or the super admin", () => {
     assert.ok(permissionsOf({ role: "org_admin", roleKey: "owner", roleIsSystem: true }).includes("analytics.view"));
     assert.ok(permissionsOf({ role: "super_admin" }).includes("analytics.view"));
-  });
-});
-
-describe("Members actions need See members", () => {
-  it("names what is missing, or nothing when the set is whole", () => {
-    assert.equal(missingDependency(["platform.access", "members.view", "members.edit"]), null);
-    assert.equal(missingDependency(["platform.access", "members.history", "project.view"]), null);
-    assert.match(
-      missingDependency(["platform.access", "members.edit", "members.data_rules"]) ?? "",
-      /members\.edit, members\.data_rules need members\.view/
-    );
-  });
-
-  it("covers every Members action except See members and the access log", () => {
-    assert.deepEqual(
-      [...NEEDS_MEMBERS_VIEW].sort(),
-      PEOPLE_PERMISSIONS.filter((p) => p !== "members.view" && p !== "members.history").sort()
-    );
-  });
-
-  it("a role or limits saved before the rule grant no Members action without See members", () => {
-    const custom = permissionsOf({ role: "member", roleKey: "lead", roleIsSystem: false, customPermissions: ["platform.access", "members.edit", "members.history"] });
-    assert.deepEqual(custom.sort(), ["members.history", "platform.access"]);
-    const admin = permissionsOf({ role: "org_admin", roleKey: "admin", roleIsSystem: true, limits: ["members.view"] });
-    for (const p of NEEDS_MEMBERS_VIEW) assert.ok(!admin.includes(p), p);
-    assert.ok(admin.includes("members.history") && admin.includes("project.create"));
   });
 });
 
@@ -228,9 +251,9 @@ describe("permissionsOf", () => {
       role: "member",
       roleKey: "analyst",
       roleIsSystem: false,
-      customPermissions: ["platform.access", "analytics.view", "dashboard.create", "made.up", "members.manage", "sources.manage"],
+      customPermissions: ["platform.access", "project.view", "dashboard.view", "made.up", "members.manage", "sources.manage"],
     });
-    assert.deepEqual(got.sort(), ["analytics.view", "dashboard.create", "platform.access"]);
+    assert.deepEqual(got.sort(), ["dashboard.view", "platform.access", "project.view"]);
   });
 
   it("gives a custom role with no rows nothing", () => {
