@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { builtKey, draftsFor, engineView, liveVersions, parseRegistration, sourceKey, currentRows, pinPlan, pinsOf, publishPlan, unpublishPlan } from "../../../../src/lib/programs/catalogue";
+import { builtKey, draftsFor, engineView, liveVersions, parseRegistration, sourceKey, currentRows, pinPlan, pinsOf, publishPlan, unpublishPlan, removePlan } from "../../../../src/lib/programs/catalogue";
 
 const H = "a".repeat(64);
 const base = { name: "orders-kpi", version: "1.2.0", hash: H, bytes: 1234, manifest: { name: "orders-kpi", version: "1.2.0", server: true } };
@@ -110,6 +110,14 @@ describe("the current pointer", () => {
     const a10 = rows[0], a11 = rows[1];
     assert.deepEqual(unpublishPlan(rows, a11.id), { nextId: a10.id, changes: { [a11.id]: { current: false, pinned: false }, [a10.id]: { current: true } } });
     assert.deepEqual(unpublishPlan(rows, a10.id), { nextId: null, changes: { [a10.id]: { current: false, pinned: false } } });
+  });
+  it("remove retracts every published build of the name, leaving drafts and other programs alone", () => {
+    const a10 = rows[0], a11 = rows[1];
+    assert.deepEqual(removePlan(rows, "a"), { ids: [a10.id, a11.id], changes: { [a10.id]: { current: false, pinned: false }, [a11.id]: { current: false, pinned: false } } });
+    assert.deepEqual(removePlan(rows, "nope"), { ids: [], changes: {} });
+    // After the removal nothing of "a" is current; "c" still is.
+    const after = rows.map((r) => (removePlan(rows, "a").ids.includes(r.id) ? { ...r, publishedAt: null, status: "unpublished", current: false } : r));
+    assert.deepEqual(ids(currentRows(after)), ["c@3.0.0"]);
   });
   it("pin by hash makes a published build current and frozen; unpin keeps current and thaws; a draft cannot be pinned", () => {
     const a10 = rows[0], a11 = rows[1], a20 = rows[2];
