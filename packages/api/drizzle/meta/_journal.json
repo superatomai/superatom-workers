@@ -365,6 +365,20 @@
       "when": 1795501290479,
       "tag": "0051_absent_prima",
       "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1795768484466,
+      "tag": "0052_bumpy_moon_knight",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1796014703610,
+      "tag": "0053_hot_banshee",
+      "breakpoints": true
     }
   ]
 }

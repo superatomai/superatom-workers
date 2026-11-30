@@ -11,16 +11,16 @@ const analyticsRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 /**
  * POST /analytics/chat
- * Ingest an analytics event — chat, dashboard-agent, or report-generation
- * usage, distinguished by `type` (called by the SDK server-to-server, no
- * auth required). One ingest path for all three types rather than separate
+ * Ingest an analytics event — chat, dashboard-agent, report-generation, or
+ * program-workflow usage, distinguished by `type` (called by the SDK server-to-server, no
+ * auth required). One ingest path for all types rather than separate
  * routes per type; `type` defaults to "chat_agent" when omitted so SDK builds
  * that predate this field keep working unchanged.
  */
 analyticsRouter.post("/analytics/chat", async (c) => {
   const db = c.get("db");
   const body = await c.req.json<{
-    type?: "chat_agent" | "dashboard" | "report";
+    type?: "chat_agent" | "dashboard" | "report" | "workflow";
     userId: string;
     orgId?: string;
     projectId: string;
@@ -45,7 +45,10 @@ analyticsRouter.post("/analytics/chat", async (c) => {
     outputTokens: number;
     cost: string; // numeric as string for precision
     latencyMs: number;
-    status: "success" | "error" | "aborted";
+    status: "success" | "error" | "aborted" | "used";
+    // Workflow only: the visit's own id, a UUID the SDK makes. The first event with it
+    // creates the row, later ones update that row.
+    visitId?: string;
     errorMessage?: string;
     // What the asker was allowed to see — see ACCESS-AUDIT-PLAN.md. Optional:
     // an SDK that predates them simply sends neither, which is recorded as
@@ -64,6 +67,11 @@ analyticsRouter.post("/analytics/chat", async (c) => {
   }
   if (type === "chat_agent" && !body.question) {
     return c.json({ error: "question is required for type=chat_agent" }, 400);
+  }
+  if (body.visitId !== undefined) {
+    if (type !== "workflow") return c.json({ error: "visitId is only for type=workflow" }, 400);
+    if (!UUID_RE.test(body.visitId)) return c.json({ error: "visitId must be a UUID" }, 400);
+    if (!Number.isInteger(body.latencyMs)) return c.json({ error: "latencyMs is required with visitId" }, 400);
   }
 
   // The org is the project's own, not the one the client's env claims: SA_ORG_ID is typed
@@ -90,36 +98,71 @@ analyticsRouter.post("/analytics/chat", async (c) => {
     }
   }
 
-  const [event] = await db
-    .insert(chatAnalytics)
-    .values({
-      type,
-      userId: body.userId,
-      orgId,
-      projectId: body.projectId,
-      threadId: body.threadId || null,
-      messageIndex: body.messageIndex ?? null,
-      question: body.question || null,
-      sourcesUsed: body.sourcesUsed || null,
-      sqlGenerated: body.sqlGenerated || null,
-      response: body.response || null,
-      appId: body.appId || null,
-      conversationId: body.conversationId ?? null,
-      model: body.model,
-      inputTokens: body.inputTokens,
-      outputTokens: body.outputTokens,
-      cost: body.cost,
-      latencyMs: body.latencyMs,
-      status: body.status,
-      errorMessage: body.errorMessage || null,
-      accessSource: body.accessSource ?? null,
-      // Only alongside a source: a hash with nothing saying where it came from
-      // is a dangling reference, and the trail is better off recording nothing.
-      accessHash: body.accessSource ? body.accessHash ?? null : null,
-    })
-    .returning({ id: chatAnalytics.id, conversationId: chatAnalytics.conversationId });
+  const values = {
+    type,
+    userId: body.userId,
+    orgId,
+    projectId: body.projectId,
+    threadId: body.threadId || null,
+    messageIndex: body.messageIndex ?? null,
+    question: body.question || null,
+    sourcesUsed: body.sourcesUsed || null,
+    sqlGenerated: body.sqlGenerated || null,
+    response: body.response || null,
+    appId: body.appId || null,
+    conversationId: body.conversationId ?? null,
+    model: body.model,
+    inputTokens: body.inputTokens,
+    outputTokens: body.outputTokens,
+    cost: body.cost,
+    latencyMs: body.latencyMs,
+    status: body.status,
+    errorMessage: body.errorMessage || null,
+    accessSource: body.accessSource ?? null,
+    // Only alongside a source: a hash with nothing saying where it came from
+    // is a dangling reference, and the trail is better off recording nothing.
+    accessHash: body.accessSource ? body.accessHash ?? null : null,
+  };
+  const returned = { id: chatAnalytics.id, conversationId: chatAnalytics.conversationId };
 
-  return c.json({ success: true, id: event.id, conversationId: event.conversationId }, 201);
+  if (body.visitId === undefined) {
+    const [event] = await db.insert(chatAnalytics).values(values).returning(returned);
+    return c.json({ success: true, id: event.id, conversationId: event.conversationId }, 201);
+  }
+
+  // Whose visit it is: an id can only update the same user's workflow row in the same project.
+  const sameVisit = [
+    eq(chatAnalytics.type, "workflow"),
+    eq(chatAnalytics.userId, body.userId),
+    eq(chatAnalytics.projectId, body.projectId),
+  ];
+  const [visit] = await db
+    .insert(chatAnalytics)
+    .values({ ...values, id: body.visitId })
+    .onConflictDoUpdate({
+      target: chatAnalytics.id,
+      // Who, where and when the visit began (createdAt) stay as first saved.
+      set: {
+        question: values.question,
+        response: values.response,
+        status: values.status,
+        errorMessage: values.errorMessage,
+        latencyMs: values.latencyMs,
+        model: values.model,
+        inputTokens: values.inputTokens,
+        outputTokens: values.outputTokens,
+        cost: values.cost,
+      },
+      // Never backwards: an update that arrives late covers less time than the one saved.
+      setWhere: and(...sameVisit, lte(chatAnalytics.latencyMs, body.latencyMs)),
+    })
+    .returning(returned);
+  if (visit) return c.json({ success: true, id: visit.id, conversationId: visit.conversationId }, 200);
+
+  // Nothing written: either that late update, or an id that is some other event's.
+  const [saved] = await db.select(returned).from(chatAnalytics).where(and(eq(chatAnalytics.id, body.visitId), ...sameVisit)).limit(1);
+  if (!saved) return c.json({ error: "visitId belongs to another event" }, 409);
+  return c.json({ success: true, id: saved.id, conversationId: saved.conversationId, updated: false }, 200);
 });
 
 /**
@@ -151,7 +194,7 @@ analyticsRouter.patch("/analytics/chat/:id/feedback", async (c) => {
 /**
  * GET /analytics/chat?type=&orgId=&projectId=&from=&to=&userId=&limit=&offset=
  * Query analytics events (admin only). `type` is one of "chat_agent" |
- * "dashboard" | "report" | "all" — defaults to "chat_agent" when omitted so
+ * "dashboard" | "report" | "workflow" | "all" — defaults to "chat_agent" when omitted so
  * existing callers that predate dashboard/report tracking see the same rows
  * they always have.
  */
@@ -228,7 +271,7 @@ function parseScopeParams(c: any) {
   if (to) scopeConditions.push(lte(chatAnalytics.createdAt, new Date(to)));
 
   const conditions = [...scopeConditions];
-  if (type !== "all") conditions.push(eq(chatAnalytics.type, type as "chat_agent" | "dashboard" | "report"));
+  if (type !== "all") conditions.push(eq(chatAnalytics.type, type as "chat_agent" | "dashboard" | "report" | "workflow"));
 
   return {
     type, orgId, projectId, from, to,

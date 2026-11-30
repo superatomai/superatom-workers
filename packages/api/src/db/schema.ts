@@ -744,6 +744,8 @@ export const analyticsStatusEnum = pgEnum("analytics_status", [
   "success",
   "error",
   "aborted",
+  // A workflow visit with no error, where nothing says it reached its result.
+  "used",
 ]);
 
 // One row shape covers chat, dashboard-agent, and report-generation usage —
@@ -766,6 +768,7 @@ export const analyticsTypeEnum = pgEnum("analytics_type", [
   "chat_agent",
   "dashboard",
   "report",
+  "workflow",
 ]);
 
 // ─── Chat Analytics ─────────────────────────────────────
