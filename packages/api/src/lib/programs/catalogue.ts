@@ -135,6 +135,19 @@ export function unpublishPlan<T extends CatalogueRow>(rows: T[], id: string): { 
 }
 
 /**
+ * Removing a program retracts every published build of the name at once: each loses its
+ * pointer and pin and is marked unpublished, so the project's engines drop the program on
+ * their next sync. Drafts and already-retracted builds are untouched; nothing is deleted,
+ * and any build can be published again.
+ */
+export function removePlan<T extends CatalogueRow>(rows: T[], name: string): { ids: string[]; changes: FlagChanges } {
+  const ids = rows.filter((r) => r.name === name && publishedReady(r)).map((r) => r.id);
+  const changes: FlagChanges = {};
+  for (const id of ids) changes[id] = { current: false, pinned: false };
+  return { ids, changes };
+}
+
+/**
  * Pin: the published build with this hash becomes current and frozen. Unpin
  * (hash null): the current build stays current, no longer frozen.
  */
