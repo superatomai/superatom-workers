@@ -1,6 +1,6 @@
 -- Personal keys for the `sa` tool (db/schema.ts personKeys). Safe to run more than once.
--- Run by hand on production before the worker that uses it is deployed; the migration for it is added on dev,
--- after the permission migrations, because their numbers and times come first.
+-- Run by hand on production before the worker that uses it is deployed. The same SQL is migration 0054 on dev (after the permission
+-- migrations, whose numbers and times come first), so when the permissions release reaches production that migration finds the table and does nothing.
 CREATE TABLE IF NOT EXISTS "person_keys" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"user_id" uuid NOT NULL,
@@ -17,10 +17,10 @@ CREATE TABLE IF NOT EXISTS "person_keys" (
 	CONSTRAINT "person_keys_code_id_unique" UNIQUE("code_id")
 );
 DO $$ BEGIN
-	IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'person_keys_user_id_users_id_fk') THEN
+	IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'person_keys_user_id_users_id_fk' AND conrelid = to_regclass('person_keys')) THEN
 		ALTER TABLE "person_keys" ADD CONSTRAINT "person_keys_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;
 	END IF;
-	IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'person_keys_org_id_organizations_id_fk') THEN
+	IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'person_keys_org_id_organizations_id_fk' AND conrelid = to_regclass('person_keys')) THEN
 		ALTER TABLE "person_keys" ADD CONSTRAINT "person_keys_org_id_organizations_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."organizations"("id") ON DELETE set null ON UPDATE no action;
 	END IF;
 END $$;
