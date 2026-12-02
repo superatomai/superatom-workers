@@ -547,43 +547,6 @@ export const objects = pgTable(
   ]
 );
 
-/** Unused (old access levels): kept only until the tables are dropped. Nothing reads or writes them. */
-export const objectRoles = pgTable(
-  "object_roles",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    orgId: uuid("org_id").references(() => organizations.id, { onDelete: "cascade" }),
-    key: varchar("key", { length: 64 }).notNull(),
-    name: varchar("name", { length: 255 }).notNull(),
-    description: text("description"),
-    objectType: varchar("object_type", { length: 32 }),
-    isSystem: boolean("is_system").default(false).notNull(),
-    createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-  },
-  (table) => [
-    uniqueIndex("object_roles_org_key_idx").on(table.orgId, table.key),
-    uniqueIndex("object_roles_builtin_key_idx").on(table.key).where(sql`${table.orgId} IS NULL`),
-    check(
-      "object_roles_scope_chk",
-      sql`(${table.isSystem} AND ${table.orgId} IS NULL) OR (NOT ${table.isSystem} AND ${table.orgId} IS NOT NULL)`
-    ),
-  ]
-);
-
-/** Unused, with object_roles: kept only until dropped. */
-export const objectRoleActions = pgTable(
-  "object_role_actions",
-  {
-    roleId: uuid("role_id")
-      .notNull()
-      .references(() => objectRoles.id, { onDelete: "cascade" }),
-    action: varchar("action", { length: 32 }).notNull(),
-  },
-  (table) => [primaryKey({ columns: [table.roleId, table.action] })]
-);
-
 export const objectGrants = pgTable(
   "object_grants",
   {
@@ -596,15 +559,12 @@ export const objectGrants = pgTable(
     principalId: uuid("principal_id").notNull(),
     // The actions this share allows (view, edit, delete, share, disable).
     actions: text("actions").array().default(sql`'{}'::text[]`).notNull(),
-    // Unused (old access level): kept only until dropped with object_roles.
-    objectRoleId: uuid("object_role_id").references(() => objectRoles.id, { onDelete: "restrict" }),
     grantedBy: uuid("granted_by").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex("object_grants_principal_idx").on(table.objectId, table.principalType, table.principalId),
     index("object_grants_lookup_idx").on(table.principalType, table.principalId),
-    index("object_grants_role_idx").on(table.objectRoleId),
   ]
 );
 
