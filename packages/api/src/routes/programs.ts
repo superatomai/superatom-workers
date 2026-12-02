@@ -13,7 +13,7 @@ import { projectPrograms, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authenticateRequest } from "../middleware/auth";
 import type { AppContext } from "../lib/project-access";
-import { builtKey, currentRows, draftsFor, engineView, parseRegistration, pinPlan, pinsOf, publishPlan, removePlan, sourceKey, unpublishPlan, type FlagChanges } from "../lib/programs/catalogue";
+import { adminView, builtKey, currentRows, draftsFor, engineView, parseRegistration, pinPlan, pinsOf, publishPlan, removePlan, sourceKey, unpublishPlan, type FlagChanges } from "../lib/programs/catalogue";
 import { notifyPrograms } from "../lib/programs/notify";
 
 const router = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -80,15 +80,7 @@ router.get("/", async (c) => {
   const live = new Set(currentRows(rows).map((r) => r.id));
   return c.json({
     pins,
-    programs: rows.map((r) => ({
-      id: r.id, name: r.name, version: r.version, hash: r.hash, bytes: r.bytes, status: r.status,
-      live: live.has(r.id), current: Boolean(r.current), pinned: Boolean(r.pinned),
-      commit: r.commit || null, builtBy: r.builtBy, uploadedAt: r.uploadedAt, publishedBy: r.publishedBy, publishedAt: r.publishedAt,
-      notes: r.notes, creatorId: r.creatorId, hasSource: Boolean(r.sourceKey),
-      title: (r.manifest as any)?.title ?? null, description: (r.manifest as any)?.description ?? null,
-      // Manifest v2: `visibility.prompt` replaced `default`, `web` is a boolean (older rows still carry `default` / `web.kind`).
-      default: Boolean((r.manifest as any)?.visibility?.prompt ?? (r.manifest as any)?.default), server: Boolean((r.manifest as any)?.server), web: Boolean((r.manifest as any)?.web),
-    })),
+    programs: rows.map((r) => adminView(r, live.has(r.id))),
   });
 });
 
