@@ -1,7 +1,7 @@
 /**
- * SDK data access — turns the `access` claim of a customer's sign-in token into
- * the user's `users.config`, which the relay stamps onto every message and the
- * backend enforces by rewriting SQL.
+ * SDK data access — turns the `access` claim of a customer's sign-in token (or
+ * an admin's per-project access configuration) into the normalised config the
+ * relay stamps onto every message and the backend enforces by rewriting SQL.
  *
  * This file is the entry point and the dispatch. The shapes themselves live in
  * `data-access/`, one folder per claim version — `v1/` for the two original
@@ -96,7 +96,7 @@ export type {
 /**
  * True when the token carries an access claim at all — any shape.
  *
- * Its absence is what makes the relay fall back to `users.config`, so an object
+ * Its absence is what makes the relay use the stored per-project configuration, so an object
  * that is merely EMPTY (`{}`) still counts: the customer said something, and
  * silently using stored config instead would be a different answer than they
  * gave.

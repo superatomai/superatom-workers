@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { and, desc, eq, inArray, lt, or, type SQL } from "drizzle-orm";
-import { accessLog, apps, objectRoles, objects, organizations, projects, roles, users } from "../db/schema";
+import { accessLog, apps, objects, organizations, projects, roles, users } from "../db/schema";
 import type { Database } from "../db";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, orgScopeGuard, requirePermission } from "../middleware/auth";
@@ -80,7 +80,7 @@ accessLogRouter.get("/", async (c) => {
   );
 });
 
-/** Names by id across people, org roles, sharing roles, projects and organizations (ids never collide). */
+/** Names by id across people, roles, projects and organizations (ids never collide). */
 async function namesById(db: Database, ids: (string | null | undefined)[]): Promise<Map<string, string>> {
   const wanted = [...new Set(ids.filter((id): id is string => !!id && UUID.test(id)))];
   const out = new Map<string, string>();
@@ -89,7 +89,6 @@ async function namesById(db: Database, ids: (string | null | undefined)[]): Prom
   const lists = await Promise.all([
     db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, wanted)),
     db.select({ id: roles.id, name: roles.name }).from(roles).where(inArray(roles.id, wanted)),
-    db.select({ id: objectRoles.id, name: objectRoles.name }).from(objectRoles).where(inArray(objectRoles.id, wanted)),
     db.select({ id: projects.id, name: projects.name }).from(projects).where(inArray(projects.id, wanted)),
     db.select({ id: organizations.id, name: organizations.name }).from(organizations).where(inArray(organizations.id, wanted)),
   ]);

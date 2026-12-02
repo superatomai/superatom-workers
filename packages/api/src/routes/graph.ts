@@ -1,19 +1,22 @@
 import { Hono } from "hono";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { concepts, graphChangeHeads, graphChangeRequests, graphChanges, graphEdges, graphEngineState, graphNodes, graphReleaseEvents, graphReleases, users } from "../db/schema";
+import { concepts, graphChangeHeads, graphChangeRequests, graphChanges, graphEdges, graphEngineState, graphNodes, graphReleaseEvents, graphReleases, objects, users } from "../db/schema";
 import { withTransaction, type Tx } from "../db/tx";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, requireReadWrite } from "../middleware/auth";
-import { roleAndPermissions } from "../lib/permissions";
+import { authMiddleware, projectPermissions, requireProjectPermission } from "../middleware/auth";
+import { PROJECT_PERMISSIONS, roleAndPermissions } from "../lib/permissions";
+import { callerOf, graphItemKey, graphItemsAccess, reachesGraphThroughItems, type GraphItemRef } from "../lib/objects";
+import type { ObjectAction } from "../lib/object-policy";
+import { projectPermissionsIn } from "../lib/project-roles";
 import { assertProjectAccess, type AppContext } from "../lib/project-access";
 import { HttpError } from "../lib/graph/errors";
 import {
-  canEditDirectly,
   conceptFieldsOf,
   deleteConcept,
   deleteNode,
   getConcept,
   getNode,
+  isBuiltIn,
   loadNodeProposal,
   loadWorkingCopy,
   lockProject,
@@ -26,21 +29,31 @@ import {
 } from "../lib/graph/store";
 import { parseConceptInput, parseEditVersion, parseId, parseNodeInput } from "../lib/graph/validate";
 import {
-  createRequest,
   currentTarget,
-  flattenProposal,
   getRequest,
   mergeRequest,
   rejectRequest,
   updateOwnRequest,
 } from "../lib/graph/requests";
 import { currentRelease, diffItems, discardDraft, getRelease, notifyChanges, notifyRelease, pendingChanges, publish, releaseContent, rollback, type ReleaseItem } from "../lib/graph/release";
-import { importGraph, type ImportMode } from "../lib/graph/import";
+import { importGraph, type ImportMode, type ImportRights } from "../lib/graph/import";
 
-/** Composition graph routes (/projects/:projectId/graph): model.view to read, model.edit to change; engines get every edit as their draft and answer from the published release. */
+/**
+ * Knowledge graph routes. Seeing the graph needs graph.view (the caller's role in that project);
+ * each change is checked on the domain or concept it touches, as on a dashboard.
+ */
 
 const graphRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
-graphRouter.use("*", authMiddleware, requireReadWrite("model.view", "model.edit"));
+graphRouter.use("*", authMiddleware, async (c, next) => {
+  const projectId = c.req.param("projectId") ?? "";
+  // The role shows the graph: the usual check (it also refuses changes from SDK sessions).
+  if ((await projectPermissions(c, projectId)).includes("graph.view")) return requireProjectPermission("graph.view")(c, next);
+  // Or a domain or concept here is shared with them, or theirs (1 Dec): that opens the graph too.
+  const viaItems = await reachesGraphThroughItems(c.get("db"), callerOf(c), projectId);
+  if (!viaItems) return c.json({ error: "Your role in this project doesn't let you see the knowledge graph" }, 403);
+  if (c.get("tokenSource") === "sdk" && c.req.method !== "GET" && c.req.method !== "HEAD") return c.json({ error: "Not available to SDK sessions" }, 403);
+  return next();
+});
 
 /** Resolves the project, builds the caller's scope, and turns HttpError into a JSON response. */
 function handler(fn: (c: AppContext, s: Scope) => Promise<Response>) {
@@ -88,8 +101,8 @@ const withOwner = <T extends { ownerId: string | null }>(row: T, owners: Map<str
   owner: row.ownerId ? { id: row.ownerId, ...(owners.get(row.ownerId) ?? { name: null, email: null }) } : null,
 });
 
-/** The new owner must be an active member of the project's org who may manage the graph. */
-async function assertAdminOfOrg(c: AppContext, s: Scope, userId: unknown): Promise<string> {
+/** The new owner must be an active user of the org who sees the knowledge graph in this project. */
+async function assertSeesGraph(c: AppContext, s: Scope, userId: unknown): Promise<string> {
   if (typeof userId !== "string" || !/^[0-9a-f-]{36}$/i.test(userId)) throw new HttpError(400, "ownerId must be a user id");
   const db = c.get("db");
   const [u] = await db
@@ -97,14 +110,120 @@ async function assertAdminOfOrg(c: AppContext, s: Scope, userId: unknown): Promi
     .from(users)
     .where(eq(users.id, userId))
     .limit(1);
-  if (!u || !u.isActive || u.orgId !== s.orgId) {
-    throw new HttpError(400, "The new owner must be an active user of this organization who can manage the graph");
-  }
-  const { permissions } = await roleAndPermissions(db, u);
-  if (!permissions.includes("model.edit")) {
-    throw new HttpError(400, "The new owner must be an active user of this organization who can manage the graph");
-  }
+  const refused = new HttpError(400, "The new owner must be an active user who can see the knowledge graph in this project");
+  if (!u || !u.isActive || u.orgId !== s.orgId) throw refused;
+  const { orgRole, permissions } = await roleAndPermissions(db, u);
+  const inProject = (await projectPermissionsIn(db, { userId, orgRole, orgPermissions: permissions }, [s.projectId])).get(s.projectId) ?? [];
+  if (!inProject.includes("graph.view")) throw refused;
   return userId;
+}
+
+// ═══ Who may do what (1 Dec): domains and concepts are owned like dashboards ═══
+// Its owner does everything; the project's owner too; the project's Admins all but delete and
+// transfer; anyone else what its owner shares. Seeing the graph is the role's (graph.view).
+
+const domainRef = (node: { id: number; ownerId: string | null; name: string; meta: unknown }): GraphItemRef =>
+  ({ type: "domain", id: node.id, ownerId: node.ownerId, builtIn: isBuiltIn(node) });
+const conceptRef = (concept: { id: number; ownerId: string | null }): GraphItemRef => ({ type: "concept", id: concept.id, ownerId: concept.ownerId });
+
+/** The caller's actions on these domains and concepts, by graphItemKey. */
+const actionsOn = (c: AppContext, s: Scope, items: GraphItemRef[]) => graphItemsAccess(c.get("db"), callerOf(c), s, items);
+
+/** Refuses unless the caller may `action` the item. Pure wording, for its tests. */
+export function refusalFor(type: GraphItemRef["type"], action: ObjectAction): string {
+  if (action === "delete") return `Only its owner can delete this ${type}`;
+  if (action === "handover") return `Only its owner can transfer this ${type}`;
+  return `You can't change this ${type}: ask its owner to share Edit with you`;
+}
+
+async function requireOn(c: AppContext, s: Scope, item: GraphItemRef, action: ObjectAction): Promise<void> {
+  const actions = (await actionsOn(c, s, [item])).get(graphItemKey(item.type, item.id))?.actions ?? [];
+  if (!actions.includes(action)) throw new HttpError(403, refusalFor(item.type, action));
+}
+
+/**
+ * A domain's piece (prompt part, file, setting…) goes with the domains that use it: changed by whoever
+ * may edit one of them. One no domain uses yet: by its owner.
+ */
+async function requireEditPiece(c: AppContext, s: Scope, piece: { id: number; ownerId: string | null }): Promise<void> {
+  const domains = await c.get("db")
+    .select({ id: graphNodes.id, ownerId: graphNodes.ownerId, name: graphNodes.name, meta: graphNodes.meta })
+    .from(graphEdges)
+    .innerJoin(graphNodes, eq(graphNodes.id, graphEdges.parentId))
+    .where(and(eq(graphEdges.childNodeId, piece.id), eq(graphNodes.kind, "domain"), isNull(graphNodes.deletedAt)));
+  if (!domains.length) {
+    if (piece.ownerId === s.userId) return;
+    throw new HttpError(403, "You can't change this part: it isn't in a domain yet, and it isn't yours");
+  }
+  const access = await actionsOn(c, s, domains.map(domainRef));
+  if (![...access.values()].some((a) => a.actions.includes("edit"))) {
+    throw new HttpError(403, "You can't change this part: ask the owner of a domain that uses it to share Edit with you");
+  }
+}
+
+/** What a graph permission lets someone do, for its refusal. */
+const ROLE_GIVES = {
+  "domain.create": "create domains",
+  "concept.create": "create concepts",
+  "graph.import": "import into the knowledge graph",
+} as const;
+
+async function requireRolePermission(c: AppContext, s: Scope, permission: keyof typeof ROLE_GIVES): Promise<void> {
+  if (!(await projectPermissions(c, s.projectId)).includes(permission)) {
+    throw new HttpError(403, `Your role in this project doesn't let you ${ROLE_GIVES[permission]}`);
+  }
+}
+
+/**
+ * A new instruction (part, file…) is for a domain: created by someone whose role creates domains or
+ * writes the shared and default instructions, or who may edit some domain (its owner shared Edit).
+ */
+async function requireCreatePiece(c: AppContext, s: Scope): Promise<void> {
+  const held = await projectPermissions(c, s.projectId);
+  if (held.includes("domain.create") || held.includes("instructions.edit")) return;
+  const domains = await c.get("db")
+    .select({ id: graphNodes.id, ownerId: graphNodes.ownerId, name: graphNodes.name, meta: graphNodes.meta })
+    .from(graphNodes)
+    .where(and(eq(graphNodes.projectId, s.projectId), eq(graphNodes.kind, "domain"), isNull(graphNodes.deletedAt)));
+  const access = await actionsOn(c, s, domains.map(domainRef));
+  if (![...access.values()].some((a) => a.actions.includes("edit"))) {
+    throw new HttpError(403, "You can't create instructions: you can't edit any domain they could go in");
+  }
+}
+
+/** The project's Admins: every project permission there (the project's owner and org Owners/Admins included). */
+async function isProjectAdmin(c: AppContext, s: Scope): Promise<boolean> {
+  const held = await projectPermissions(c, s.projectId);
+  return PROJECT_PERMISSIONS.every((p) => held.includes(p));
+}
+
+/** Publishing, rolling back and discarding change everyone's items at once: the project's Admins only. */
+async function requireProjectAdmin(c: AppContext, s: Scope): Promise<void> {
+  if (!(await isProjectAdmin(c, s))) {
+    throw new HttpError(403, "Only the project's Admins can do this: it changes the whole knowledge graph");
+  }
+}
+
+/** Domains and concepts with the caller's actions on each (other nodes as they are). */
+async function withActions<N extends { id: number; kind: string; ownerId: string | null; name: string; meta: unknown }, C extends { id: number; ownerId: string | null }>(
+  c: AppContext, s: Scope, nodes: N[], conceptRows: C[]
+) {
+  const access = await actionsOn(c, s, [...nodes.filter((n) => n.kind === "domain").map(domainRef), ...conceptRows.map(conceptRef)]);
+  const actionsOf = (key: string) => access.get(key)?.actions ?? [];
+  return {
+    nodes: nodes.map((n) => (n.kind === "domain" ? { ...n, actions: actionsOf(graphItemKey("domain", n.id)) } : n)),
+    concepts: conceptRows.map((x) => ({ ...x, actions: actionsOf(graphItemKey("concept", x.id)) })),
+  };
+}
+
+/** A domain or concept deleted: its object row (and so its shares and restrictions) goes too. */
+const dropObject = (q: Tx, item: GraphItemRef) =>
+  q.delete(objects).where(and(eq(objects.type, item.type), eq(objects.refId, String(item.id))));
+
+/** Hands a domain or concept to a new owner: the graph row and its object row together. */
+async function handOver(c: AppContext, s: Scope, item: GraphItemRef): Promise<string> {
+  await requireOn(c, s, item, "handover");
+  return assertSeesGraph(c, s, (await readBody(c)).ownerId);
 }
 
 // ═══ Overview ══════════════════════════════════════════
@@ -122,16 +241,22 @@ graphRouter.get(
         .from(graphChangeRequests)
         .where(and(eq(graphChangeRequests.projectId, s.projectId), eq(graphChangeRequests.status, "open"))),
     ]);
-    const owners = await ownerNames(db, [...wc.nodes.map((n) => n.ownerId), ...wc.concepts.map((x) => x.ownerId)]);
+    const [owners, mine, mayPublish] = await Promise.all([
+      ownerNames(db, [...wc.nodes.map((n) => n.ownerId), ...wc.concepts.map((x) => x.ownerId)]),
+      withActions(c, s, wc.nodes, wc.concepts),
+      isProjectAdmin(c, s),
+    ]);
     return c.json({
-      nodes: wc.nodes.map((n) => withOwner(n, owners)),
-      concepts: wc.concepts.map((x) => withOwner(x, owners)),
+      nodes: mine.nodes.map((n) => withOwner(n, owners)),
+      concepts: mine.concepts.map((x) => withOwner(x, owners)),
       edges: sortedEdges(wc.edges),
       terms: wc.terms,
       currentRelease: current
         ? { id: current.release.id, seq: current.release.seq, rootHash: current.release.rootHash, createdAt: current.release.createdAt, eventSeq: current.eventSeq }
         : null,
       openChangeRequests: open?.count ?? 0,
+      // Publish, roll back, discard and import: the project's Admins only.
+      mayPublish,
     });
   }),
 );
@@ -149,8 +274,8 @@ graphRouter.get(
       .from(graphNodes)
       .where(and(eq(graphNodes.projectId, s.projectId), isNull(graphNodes.deletedAt), kind ? eq(graphNodes.kind, kind) : undefined))
       .orderBy(graphNodes.kind, graphNodes.name);
-    const owners = await ownerNames(db, rows.map((r) => r.ownerId));
-    return c.json(rows.map((r) => withOwner(r, owners)));
+    const [owners, mine] = await Promise.all([ownerNames(db, rows.map((r) => r.ownerId)), withActions(c, s, rows, [])]);
+    return c.json(mine.nodes.map((r) => withOwner(r, owners)));
   }),
 );
 
@@ -161,23 +286,30 @@ graphRouter.get(
     const db = c.get("db");
     const node = await getNode(db, s.projectId, parseId(c.req.param("id"), "node"));
     if (!node) throw new HttpError(404, "Node not found");
-    const [proposal, requests, owners] = await Promise.all([
+    const [proposal, requests, owners, mine] = await Promise.all([
       loadNodeProposal(db, node),
       db
         .select()
         .from(graphChangeRequests)
         .where(and(eq(graphChangeRequests.entity, "node"), eq(graphChangeRequests.entityId, node.id), eq(graphChangeRequests.status, "open"))),
       ownerNames(db, [node.ownerId]),
+      withActions(c, s, [node], []),
     ]);
-    return c.json({ ...withOwner(node, owners), edges: proposal.edges, terms: proposal.terms, openChangeRequests: requests });
+    return c.json({ ...withOwner(mine.nodes[0], owners), edges: proposal.edges, terms: proposal.terms, openChangeRequests: requests });
   }),
 );
 
-/** POST /nodes — { kind, name, title?, body, meta?, status?, edges?, terms? }. The creator owns it. */
+/**
+ * POST /nodes — { kind, name, title?, body, meta?, status?, edges?, terms? }. The creator owns it.
+ * A domain needs domain.create; a piece (part, file…) requireCreatePiece. A piece only becomes part
+ * of the graph when a domain it's added to is edited, which needs Edit on that domain.
+ */
 graphRouter.post(
   "/nodes",
   handler(async (c, s) => {
     const p = parseNodeInput(await readBody(c));
+    if (p.fields.kind === "domain") await requireRolePermission(c, s, "domain.create");
+    else await requireCreatePiece(c, s);
     const node = await tx(c, async (q) => {
       await lockProject(q, s.projectId);
       return writeNode(q, s, null, p);
@@ -186,71 +318,68 @@ graphRouter.post(
   }),
 );
 
-/** PUT /nodes/:id — { editVersion, …fields, edges?, terms? }. Owner: applied (200); others: change request (202). */
+/** Edit on a domain (its links to concepts and parts included), or on a domain using a piece. */
+async function requireEditNode(c: AppContext, s: Scope, node: { id: number; kind: string; ownerId: string | null; name: string; meta: unknown }): Promise<void> {
+  if (node.kind === "domain") await requireOn(c, s, domainRef(node), "edit");
+  else await requireEditPiece(c, s, node);
+}
+
+/** PUT /nodes/:id — { editVersion, …fields, edges?, terms? }. Needs Edit (see requireEditNode). */
 graphRouter.put(
   "/nodes/:id",
   handler(async (c, s) => {
     const id = parseId(c.req.param("id"), "node");
     const body = await readBody(c);
     const editVersion = parseEditVersion(body.editVersion);
-    const result = await tx(c, async (q) => {
+    const found = await getNode(c.get("db"), s.projectId, id);
+    if (!found) throw new HttpError(404, "Node not found");
+    await requireEditNode(c, s, found);
+    const node = await tx(c, async (q) => {
       await lockProject(q, s.projectId);
-      const node = await getNode(q, s.projectId, id);
-      if (!node) throw new HttpError(404, "Node not found");
-      const p = parseNodeInput(body, await loadNodeProposal(q, node));
-      if (canEditDirectly(node, s)) {
-        return { node: await writeNode(q, s, node, p, { expectedEditVersion: editVersion }) };
-      }
-      const request = await createRequest(q, s, {
-        entity: "node",
-        entityId: node.id,
-        action: "update",
-        baseEditVersion: editVersion,
-        proposed: flattenProposal(p),
-      });
-      return { changeRequest: request };
+      const current = await getNode(q, s.projectId, id);
+      if (!current) throw new HttpError(404, "Node not found");
+      return writeNode(q, s, current, parseNodeInput(body, await loadNodeProposal(q, current)), { expectedEditVersion: editVersion });
     });
-    return "node" in result ? c.json(result.node) : c.json({ changeRequest: result.changeRequest }, 202);
+    return c.json(node);
   }),
 );
 
-/** DELETE /nodes/:id?editVersion=N — the owner deletes (soft); anyone else requests it. */
+/** DELETE /nodes/:id?editVersion=N — soft. A domain: its owner (or the project's owner); a piece: Edit as above. */
 graphRouter.delete(
   "/nodes/:id",
   handler(async (c, s) => {
     const id = parseId(c.req.param("id"), "node");
     const editVersion = parseEditVersion(c.req.query("editVersion"));
-    const result = await tx(c, async (q) => {
+    const found = await getNode(c.get("db"), s.projectId, id);
+    if (!found) throw new HttpError(404, "Node not found");
+    if (found.kind === "domain") await requireOn(c, s, domainRef(found), "delete");
+    else await requireEditPiece(c, s, found);
+    await tx(c, async (q) => {
       await lockProject(q, s.projectId);
-      const node = await getNode(q, s.projectId, id);
-      if (!node) throw new HttpError(404, "Node not found");
-      if (canEditDirectly(node, s)) {
-        await deleteNode(q, s, node, editVersion);
-        return { deleted: true as const };
-      }
-      return {
-        changeRequest: await createRequest(q, s, { entity: "node", entityId: id, action: "delete", baseEditVersion: editVersion, proposed: {} }),
-      };
+      const current = await getNode(q, s.projectId, id);
+      if (!current) throw new HttpError(404, "Node not found");
+      await deleteNode(q, s, current, editVersion);
+      if (current.kind === "domain") await dropObject(q, domainRef(current));
     });
-    return "deleted" in result ? c.json({ message: "Node deleted" }) : c.json({ changeRequest: result.changeRequest }, 202);
+    return c.json({ message: "Node deleted" });
   }),
 );
 
-/** PUT /nodes/:id/owner — { ownerId }: the owner hands the node to another org admin. */
+/** PUT /nodes/:id/owner — { ownerId }: a domain's owner hands it to someone who sees the graph. */
 graphRouter.put(
   "/nodes/:id/owner",
   handler(async (c, s) => {
-    const db = c.get("db");
-    const node = await getNode(db, s.projectId, parseId(c.req.param("id"), "node"));
+    const node = await getNode(c.get("db"), s.projectId, parseId(c.req.param("id"), "node"));
     if (!node) throw new HttpError(404, "Node not found");
-    if (!canEditDirectly(node, s)) throw new HttpError(403, "Only the owner can hand this node over");
-    const ownerId = await assertAdminOfOrg(c, s, (await readBody(c)).ownerId);
+    if (node.kind !== "domain") throw new HttpError(400, "A part goes with the domains that use it: transfer the domain instead");
+    const ownerId = await handOver(c, s, domainRef(node));
     const row = await tx(c, async (q) => {
       const [updated] = await q
         .update(graphNodes)
         .set({ ownerId, updatedBy: s.userId, updatedAt: new Date() })
         .where(eq(graphNodes.id, node.id))
         .returning();
+      await q.update(objects).set({ ownerId, updatedAt: new Date() }).where(and(eq(objects.type, "domain"), eq(objects.refId, String(node.id))));
       await logChange(q, s, { entity: "node", entityId: node.id, action: "owner", before: { ownerId: node.ownerId }, after: { ownerId } });
       return updated;
     });
@@ -279,8 +408,8 @@ graphRouter.get(
         ),
       )
       .orderBy(concepts.name);
-    const owners = await ownerNames(db, rows.map((r) => r.ownerId));
-    return c.json(rows.map((r) => withOwner(r, owners)));
+    const [owners, mine] = await Promise.all([ownerNames(db, rows.map((r) => r.ownerId)), withActions(c, s, [], rows)]);
+    return c.json(mine.concepts.map((r) => withOwner(r, owners)));
   }),
 );
 
@@ -303,15 +432,17 @@ graphRouter.get(
         .where(and(eq(graphChangeRequests.entity, "concept"), eq(graphChangeRequests.entityId, concept.id), eq(graphChangeRequests.status, "open"))),
       ownerNames(db, [concept.ownerId]),
     ]);
-    return c.json({ ...withOwner(concept, owners), usedBy, openChangeRequests: requests });
+    const mine = await withActions(c, s, [], [concept]);
+    return c.json({ ...withOwner(mine.concepts[0], owners), usedBy, openChangeRequests: requests });
   }),
 );
 
-/** POST /concepts — { name, body, kind?, type?, requires?, returns?, aliases?, description?, sourceId?, originRef? } */
+/** POST /concepts — { name, body, kind?, type?, requires?, returns?, aliases?, description?, sourceId?, originRef? }. Needs concept.create; the creator owns it. */
 graphRouter.post(
   "/concepts",
   handler(async (c, s) => {
     const fields = parseConceptInput(await readBody(c));
+    await requireRolePermission(c, s, "concept.create");
     const concept = await tx(c, async (q) => {
       await lockProject(q, s.projectId);
       return writeConcept(q, s, null, fields);
@@ -320,72 +451,60 @@ graphRouter.post(
   }),
 );
 
-/** PUT /concepts/:id — { editVersion, …fields }. Owner: applied (200); others: change request (202). */
+/** PUT /concepts/:id — { editVersion, …fields }. Needs Edit on the concept. */
 graphRouter.put(
   "/concepts/:id",
   handler(async (c, s) => {
     const id = parseId(c.req.param("id"), "concept");
     const body = await readBody(c);
     const editVersion = parseEditVersion(body.editVersion);
-    const result = await tx(c, async (q) => {
+    const found = await getConcept(c.get("db"), s.projectId, id);
+    if (!found) throw new HttpError(404, "Concept not found");
+    await requireOn(c, s, conceptRef(found), "edit");
+    const concept = await tx(c, async (q) => {
       await lockProject(q, s.projectId);
-      const concept = await getConcept(q, s.projectId, id);
-      if (!concept) throw new HttpError(404, "Concept not found");
-      const fields = parseConceptInput(body, conceptFieldsOf(concept));
-      if (canEditDirectly(concept, s)) {
-        return { concept: await writeConcept(q, s, concept, fields, { expectedEditVersion: editVersion }) };
-      }
-      return {
-        changeRequest: await createRequest(q, s, {
-          entity: "concept",
-          entityId: id,
-          action: "update",
-          baseEditVersion: editVersion,
-          proposed: fields as unknown as Record<string, unknown>,
-        }),
-      };
+      const current = await getConcept(q, s.projectId, id);
+      if (!current) throw new HttpError(404, "Concept not found");
+      return writeConcept(q, s, current, parseConceptInput(body, conceptFieldsOf(current)), { expectedEditVersion: editVersion });
     });
-    return "concept" in result ? c.json(result.concept) : c.json({ changeRequest: result.changeRequest }, 202);
+    return c.json(concept);
   }),
 );
 
-/** DELETE /concepts/:id?editVersion=N */
+/** DELETE /concepts/:id?editVersion=N — soft; its owner (or the project's owner). */
 graphRouter.delete(
   "/concepts/:id",
   handler(async (c, s) => {
     const id = parseId(c.req.param("id"), "concept");
     const editVersion = parseEditVersion(c.req.query("editVersion"));
-    const result = await tx(c, async (q) => {
+    const found = await getConcept(c.get("db"), s.projectId, id);
+    if (!found) throw new HttpError(404, "Concept not found");
+    await requireOn(c, s, conceptRef(found), "delete");
+    await tx(c, async (q) => {
       await lockProject(q, s.projectId);
-      const concept = await getConcept(q, s.projectId, id);
-      if (!concept) throw new HttpError(404, "Concept not found");
-      if (canEditDirectly(concept, s)) {
-        await deleteConcept(q, s, concept, editVersion);
-        return { deleted: true as const };
-      }
-      return {
-        changeRequest: await createRequest(q, s, { entity: "concept", entityId: id, action: "delete", baseEditVersion: editVersion, proposed: {} }),
-      };
+      const current = await getConcept(q, s.projectId, id);
+      if (!current) throw new HttpError(404, "Concept not found");
+      await deleteConcept(q, s, current, editVersion);
+      await dropObject(q, conceptRef(current));
     });
-    return "deleted" in result ? c.json({ message: "Concept deleted" }) : c.json({ changeRequest: result.changeRequest }, 202);
+    return c.json({ message: "Concept deleted" });
   }),
 );
 
-/** PUT /concepts/:id/owner — { ownerId } */
+/** PUT /concepts/:id/owner — { ownerId }: its owner hands it to someone who sees the graph. */
 graphRouter.put(
   "/concepts/:id/owner",
   handler(async (c, s) => {
-    const db = c.get("db");
-    const concept = await getConcept(db, s.projectId, parseId(c.req.param("id"), "concept"));
+    const concept = await getConcept(c.get("db"), s.projectId, parseId(c.req.param("id"), "concept"));
     if (!concept) throw new HttpError(404, "Concept not found");
-    if (!canEditDirectly(concept, s)) throw new HttpError(403, "Only the owner can hand this concept over");
-    const ownerId = await assertAdminOfOrg(c, s, (await readBody(c)).ownerId);
+    const ownerId = await handOver(c, s, conceptRef(concept));
     const row = await tx(c, async (q) => {
       const [updated] = await q
         .update(concepts)
         .set({ ownerId, updatedBy: s.userId, updatedAt: new Date() })
         .where(eq(concepts.id, concept.id))
         .returning();
+      await q.update(objects).set({ ownerId, updatedAt: new Date() }).where(and(eq(objects.type, "concept"), eq(objects.refId, String(concept.id))));
       await logChange(q, s, { entity: "concept", entityId: concept.id, action: "owner", before: { ownerId: concept.ownerId }, after: { ownerId } });
       return updated;
     });
@@ -647,13 +766,17 @@ graphRouter.get(
 /** POST /discard — put the working copy back to the live release (any admin). Nothing is published. */
 graphRouter.post(
   "/discard",
-  handler(async (c, s) => c.json(await tx(c, (q) => discardDraft(q, s)))),
+  handler(async (c, s) => {
+    await requireProjectAdmin(c, s);
+    return c.json(await tx(c, (q) => discardDraft(q, s)));
+  }),
 );
 
 /** POST /publish — { notes? }: freeze the working copy as the next release and make it current. */
 graphRouter.post(
   "/publish",
   handler(async (c, s) => {
+    await requireProjectAdmin(c, s);
     const body = await c.req.json().catch(() => ({}) as Record<string, unknown>);
     const notes = typeof (body as { notes?: unknown }).notes === "string" ? ((body as { notes: string }).notes.trim() || null) : null;
     const result = await tx(c, (q) => publish(q, s, notes), "repeatable read");
@@ -666,6 +789,7 @@ graphRouter.post(
 graphRouter.post(
   "/rollback",
   handler(async (c, s) => {
+    await requireProjectAdmin(c, s);
     const body = await readBody(c);
     const toSeq = parseId(String(body.toSeq ?? ""), "release");
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
@@ -702,17 +826,50 @@ class DryRun extends Error {
   }
 }
 
-/** POST /import — { data, mode?: "merge" | "replace", dryRun? }: the platform's export file into the working copy. */
+/**
+ * What an import may change, from the importer's actions on each item now: domains and concepts they
+ * may edit (or delete), and the parts of domains they may edit (or parts that are theirs).
+ */
+async function importRights(c: AppContext, s: Scope): Promise<ImportRights> {
+  const db = c.get("db");
+  const [domainRows, conceptRows] = await Promise.all([
+    db.select({ id: graphNodes.id, ownerId: graphNodes.ownerId, name: graphNodes.name, meta: graphNodes.meta }).from(graphNodes)
+      .where(and(eq(graphNodes.projectId, s.projectId), eq(graphNodes.kind, "domain"), isNull(graphNodes.deletedAt))),
+    db.select({ id: concepts.id, ownerId: concepts.ownerId }).from(concepts)
+      .where(and(eq(concepts.projectId, s.projectId), isNull(concepts.deletedAt))),
+  ]);
+  const access = await actionsOn(c, s, [...domainRows.map(domainRef), ...conceptRows.map(conceptRef)]);
+  const allowed = (type: GraphItemRef["type"], action: ObjectAction) =>
+    new Set([...access.values()].filter((a) => a.object.type === type && a.actions.includes(action)).map((a) => Number(a.object.refId)));
+  const editableDomains = allowed("domain", "edit");
+  const editableConcepts = allowed("concept", "edit");
+  const deletableConcepts = allowed("concept", "delete");
+  const editableParts = new Set(
+    editableDomains.size
+      ? (await db.select({ id: graphEdges.childNodeId }).from(graphEdges).where(inArray(graphEdges.parentId, [...editableDomains])))
+        .flatMap((e) => (e.id !== null ? [e.id] : []))
+      : []
+  );
+  return {
+    editNode: (n) => (n.kind === "domain" ? editableDomains.has(n.id) : editableParts.has(n.id) || n.ownerId === s.userId),
+    editConcept: (x) => editableConcepts.has(x.id),
+    deleteConcept: (x) => deletableConcepts.has(x.id),
+  };
+}
+
+/** POST /import — { data, mode?: "merge" | "replace", dryRun? }: the platform's export file into the working copy. Needs graph.import. */
 graphRouter.post(
   "/import",
   handler(async (c, s) => {
+    await requireRolePermission(c, s, "graph.import");
     const body = await readBody(c);
     const mode: ImportMode = body.mode === "replace" ? "replace" : "merge";
     const dryRun = body.dryRun === true;
+    const may = await importRights(c, s);
     let result: unknown;
     try {
       result = await tx(c, async (q) => {
-        const r = await importGraph(q, s, body.data, mode);
+        const r = await importGraph(q, s, body.data, mode, may);
         if (dryRun) throw new DryRun(r);
         return r;
       });

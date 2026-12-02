@@ -1,14 +1,14 @@
 import { inArray, sql } from "drizzle-orm";
-import { concepts, graphChangeRequests, graphChanges, graphDomainTerms, graphEdges, graphNodes } from "../../db/schema";
+import { concepts, graphChanges, graphDomainTerms, graphEdges, graphNodes } from "../../db/schema";
 import type { Q } from "../../db/tx";
 import { analyseGraph, MAX_DEPTH } from "./dag";
 import { HttpError, isUniqueViolation } from "./errors";
 import { canonicalJson } from "./hash";
 import { flattenProposal } from "./requests";
 import {
-  canEditDirectly,
   conceptFieldsOf,
   edgeOrder,
+  isBuiltIn,
   loadWorkingCopy,
   lockProject,
   nodeContent,
@@ -21,26 +21,31 @@ import {
 } from "./store";
 import { parseConceptInput, parseNodeInput, type ConceptFields, type NodeProposal } from "./validate";
 
-/** Import an export file into the working copy, matching by name; other owners' items become change requests. */
+/**
+ * Import an export file into the working copy, matching by name (a concept by name and data source).
+ * New items are created and owned by the importer; existing ones change only where the importer may
+ * edit (or, to remove a concept, delete) them. The rest is kept as it is and counted as `kept`.
+ */
 
 export type ImportMode = "merge" | "replace";
-type Tally = { created: number; updated: number; unchanged: number; removed: number; requested: number };
+type Tally = { created: number; updated: number; unchanged: number; removed: number; kept: number };
 
-const tally = (): Tally => ({ created: 0, updated: 0, unchanged: 0, removed: 0, requested: 0 });
+const tally = (): Tally => ({ created: 0, updated: 0, unchanged: 0, removed: 0, kept: 0 });
 const lower = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
 /** A domain part's role → the kind of node it points at. */
 const ROLE_KIND: Record<string, string> = { prompt: "part", file: "file", setting: "setting", program: "program" };
 
+/** The export file (platform_ui graphFile.ts). A concept is one name on one data source. */
 interface FileConcept {
   name: string;
   kind?: string;
+  type?: string | null;
   description?: string | null;
   body: string;
   aliases?: string[];
   requires?: string[];
   returns?: Record<string, unknown>;
   sourceId?: string | null;
-  /** Exported only when off. */
   active?: boolean;
 }
 interface FileDomain {
@@ -50,7 +55,8 @@ interface FileDomain {
   status?: string;
   meta?: Record<string, unknown>;
   terms?: { term: string; weight?: number }[];
-  concepts?: string[];
+  /** Its concepts in order, by name and data source. */
+  concepts?: { name: string; sourceId?: string | null }[];
   parts?: { role: string; name: string; position: number }[];
 }
 interface FilePart {
@@ -58,6 +64,8 @@ interface FilePart {
   name: string;
   title?: string | null;
   body: string;
+  status?: string;
+  meta?: Record<string, unknown>;
 }
 interface ImportFile {
   /** The project it was exported from. Optional; when given it must be this project. */
@@ -83,15 +91,9 @@ function checkFile(raw: unknown, projectId: string): ImportFile {
   return f as ImportFile;
 }
 
-const isBuiltIn = (n: Pick<NodeRow, "name" | "meta">) => {
-  const meta = (n.meta ?? {}) as { shared?: boolean; fallback?: boolean };
-  return !!meta.shared || !!meta.fallback || ["shared", "generic"].includes(n.name.toLowerCase());
-};
-
 /**
- * Owner of a node the import creates. The built-ins (shared / default) have none:
- * any admin adds or removes their instructions directly, and each instruction's
- * own owner reviews edits to it.
+ * Owner of a node the import creates. The built-ins (shared / default) have none: the project's
+ * Admins and anyone whose role has instructions.edit change them (lib/objects.ts graphItemActions).
  */
 export const newNodeOwner = (n: Pick<NodeRow, "kind" | "name" | "meta">, userId: string): string | null =>
   n.kind === "domain" && isBuiltIn(n) ? null : userId;
@@ -114,7 +116,6 @@ async function inChunks<T, R>(rows: T[], write: (chunk: T[]) => Promise<R[]>): P
 
 /** A history row before its change number (numbered all at once when written). */
 type ChangeRow = Omit<typeof graphChanges.$inferInsert, "seq">;
-type RequestInsert = typeof graphChangeRequests.$inferInsert;
 
 /** A node to create or update, with its final links and terms. */
 interface NodeWrite {
@@ -235,33 +236,23 @@ const historyRow = (
   changedBy: s.userId,
 });
 
-const requestRow = (
-  s: Scope,
-  entity: "node" | "concept",
-  entityId: number,
-  action: "update" | "delete",
-  baseEditVersion: number,
-  proposed: Record<string, unknown>,
-): RequestInsert => ({
-  orgId: s.orgId,
-  projectId: s.projectId,
-  entity,
-  entityId,
-  action,
-  baseEditVersion,
-  proposed,
-  authorId: s.userId,
-  source: "import",
-});
+/** What the importer may change (routes/graph.ts works it out from their actions on each item). */
+export interface ImportRights {
+  editNode(node: NodeRow): boolean;
+  editConcept(concept: ConceptRow): boolean;
+  deleteConcept(concept: ConceptRow): boolean;
+}
 
-/** Run in a transaction (takes lockProject); plans every change in memory, then writes in bulk. */
-export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode) {
+/**
+ * Run in a transaction (takes lockProject); plans every change in memory, then writes in bulk.
+ * What's new is created (owned by the importer); an existing item changes only if `may` allows it, else it's kept.
+ */
+export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode, may: ImportRights) {
   const file = checkFile(raw, s.projectId);
   await lockProject(q, s.projectId);
   const wc = await loadWorkingCopy(q, s.projectId);
   const counts = { concepts: tally(), parts: tally(), domains: tally() };
   const changes: ChangeRow[] = [];
-  const requests: RequestInsert[] = [];
 
   const edgesOf = (id: number) => wc.edges.filter((e) => e.parentId === id);
   const termsOf = (id: number) => wc.terms.filter((t) => t.nodeId === id);
@@ -272,7 +263,7 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
     wc.nodes.map((n) => [n.id, edgesOf(n.id).map((e) => ({ nodeId: e.childNodeId, conceptId: e.childConceptId }))]),
   );
 
-  /** Sort a node into create / update / unchanged / request. */
+  /** Sort a node into create / update / unchanged / kept. */
   const planNode = (existing: NodeRow | undefined, p: NodeProposal, t: Tally, writes: NodeWrite[], removing = false) => {
     if (!existing) {
       // Named twice in the file: the later one wins, as an update of the first.
@@ -290,22 +281,22 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
     const base = proposalOf(existing, edgesOf(existing.id), termsOf(existing.id));
     if (normal(base) === normal(p)) {
       t.unchanged++;
-    } else if (canEditDirectly(existing, s)) {
+    } else if (!may.editNode(existing)) {
+      t.kept++;
+    } else {
+      // A removed domain is retired: an edit.
       writes.push({ existing, p, before: nodeContent(base) });
       finalEdges.set(existing.id, p.edges);
       if (removing) t.removed++;
       else t.updated++;
-    } else {
-      requests.push(requestRow(s, "node", existing.id, "update", existing.editVersion, flattenProposal(p)));
-      t.requested++;
     }
   };
 
   // ── Concepts
   const conceptKey = (name: unknown, sourceId: string | null | undefined) => `${lower(String(name ?? ""))}|${sourceId ?? ""}`;
   const conceptByKey = new Map(wc.concepts.map((c) => [conceptKey(c.name, c.sourceId), c]));
-  const conceptIdByName = new Map<string, number>();
-  for (const c of wc.concepts) if (!conceptIdByName.has(lower(c.name))) conceptIdByName.set(lower(c.name), c.id);
+  /** Where each concept ends up, by name and data source: what a domain's links point at. */
+  const conceptIdByKey = new Map(wc.concepts.map((c) => [conceptKey(c.name, c.sourceId), c.id]));
   const fileConceptKeys = new Set(file.concepts.map((fc) => conceptKey(fc.name, fc.sourceId)));
   /** Existing concepts the file updates. Replace mode keeps these. */
   const matchedConceptIds = new Set<number>();
@@ -333,7 +324,7 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
       name: fc.name,
       body: fc.body,
       kind: fc.kind ?? "definition",
-      type: existing?.type ?? null,
+      type: fc.type !== undefined ? fc.type : existing?.type ?? null,
       // Exports leave requires out: a file without it keeps the concept's own.
       requires: fc.requires ?? existing?.requires ?? [],
       returns: fc.returns ?? {},
@@ -341,21 +332,18 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
       description: fc.description ?? null,
       sourceId: fc.sourceId ?? null,
       originRef: existing?.originRef ?? null,
-      // Files leave it out when on; a file without it turns the concept on.
       active: fc.active ?? true,
     });
     if (!existing) {
       conceptCreates.push(fields);
       counts.concepts.created++;
     } else {
-      conceptIdByName.set(lower(fields.name), existing.id);
+      conceptIdByKey.set(conceptKey(fields.name, fields.sourceId), existing.id);
       if (canonicalJson(conceptFieldsOf(existing)) === canonicalJson(fields)) counts.concepts.unchanged++;
-      else if (canEditDirectly(existing, s)) {
+      else if (!may.editConcept(existing)) counts.concepts.kept++;
+      else {
         conceptUpdates.push({ existing, fields });
         counts.concepts.updated++;
-      } else {
-        requests.push(requestRow(s, "concept", existing.id, "update", existing.editVersion, fields as unknown as Record<string, unknown>));
-        counts.concepts.requested++;
       }
     }
   }
@@ -368,7 +356,7 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
         .returning(),
     );
     for (const row of inserted) {
-      conceptIdByName.set(lower(row.name), row.id);
+      conceptIdByKey.set(conceptKey(row.name, row.sourceId), row.id);
       changes.push(historyRow(s, "concept", row.id, "create", null, conceptFieldsOf(row)));
     }
     await inChunks(conceptUpdates, (chunk) =>
@@ -379,7 +367,7 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
         .returning({ id: concepts.id }),
     );
   } catch (err) {
-    if (isUniqueViolation(err)) throw new HttpError(409, "Two concepts in the file have the same name");
+    if (isUniqueViolation(err)) throw new HttpError(409, "Two concepts in the file have the same name and data source");
     throw err;
   }
   for (const { existing, fields } of conceptUpdates) {
@@ -392,7 +380,12 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
     const existing = nodeByKey.get(nodeKey(String(fp.kind), String(fp.name)));
     const base = existing ? proposalOf(existing, edgesOf(existing.id), termsOf(existing.id)) : undefined;
     const p = parseNodeInput(
-      { kind: fp.kind, name: fp.name, title: fp.title ?? null, body: fp.body, ...(existing ? {} : { status: "published" }) },
+      {
+        kind: fp.kind, name: fp.name, title: fp.title ?? null, body: fp.body,
+        // Its on/off and settings as exported; a new part without them is on.
+        status: fp.status ?? (existing ? undefined : "published"),
+        ...(fp.meta !== undefined ? { meta: fp.meta } : {}),
+      },
       base,
     );
     planNode(existing, p, counts.parts, partWrites);
@@ -407,9 +400,9 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
     fileDomainNames.add(lower(String(fd.name ?? "")));
     const missing: string[] = [];
     const edges: { role: string; position: number; nodeId?: number; conceptId?: number }[] = [];
-    (fd.concepts ?? []).forEach((name, i) => {
-      const id = conceptIdByName.get(lower(name));
-      if (id === undefined) missing.push(`concept "${name}"`);
+    (fd.concepts ?? []).forEach((ref, i) => {
+      const id = conceptIdByKey.get(conceptKey(ref.name, ref.sourceId));
+      if (id === undefined) missing.push(`concept "${ref.name}"${ref.sourceId ? ` (data source ${ref.sourceId})` : ""}`);
       else edges.push({ role: "concept", position: i + 1, conceptId: id });
     });
     for (const part of fd.parts ?? []) {
@@ -456,12 +449,11 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
     const gone: ConceptRow[] = [];
     for (const c of wc.concepts) {
       if (matchedConceptIds.has(c.id) || used.has(c.id)) continue;
-      if (canEditDirectly(c, s)) {
+      if (may.deleteConcept(c)) {
         gone.push(c);
         counts.concepts.removed++;
       } else {
-        requests.push(requestRow(s, "concept", c.id, "delete", c.editVersion, {}));
-        counts.concepts.requested++;
+        counts.concepts.kept++;
       }
     }
     if (gone.length) {
@@ -485,8 +477,7 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
   }
   if ([...dag.depth.values()].some((d) => d > MAX_DEPTH)) throw new HttpError(409, `Links may be at most ${MAX_DEPTH} levels deep`);
 
-  // ── Requests and history, one insert each.
-  await inChunks(requests, (chunk) => q.insert(graphChangeRequests).values(chunk).returning({ id: graphChangeRequests.id }));
+  // ── History, in one insert.
   const firstSeq = changes.length ? await takeChangeSeqs(q, s, changes.length) : 0;
   const numbered = changes.map((c, i) => ({ ...c, seq: firstSeq + i }));
   await inChunks(numbered, (chunk) => q.insert(graphChanges).values(chunk).returning({ id: graphChanges.id }));

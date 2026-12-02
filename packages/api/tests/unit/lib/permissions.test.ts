@@ -5,7 +5,9 @@ import {
   BUILT_IN_ROLES,
   FIXED,
   PEOPLE_PERMISSIONS,
+  ORG_PERMISSIONS,
   PERMISSIONS,
+  PROJECT_PERMISSIONS,
   PERMISSION_CATALOGUE,
   hasFixedPower,
   mayGrantRole,
@@ -16,6 +18,7 @@ import {
   requirementsOf,
   roleKindFor,
 } from "../../../src/lib/permissions";
+import { BUILT_IN_PROJECT_ROLES } from "../../../src/lib/project-roles";
 
 describe("the permission catalogue", () => {
   it("names every permission once, as resource.action", () => {
@@ -30,11 +33,27 @@ describe("the permission catalogue", () => {
     }
   });
 
-  it("gives every kind of object view, create, edit and delete", () => {
-    for (const r of ["project", "source", "dashboard", "report", "agent", "app"]) {
+  it("gives a project and data sources view, create, edit and delete (role-based)", () => {
+    for (const r of ["project", "source"]) {
       for (const a of ["view", "create", "edit", "delete"]) {
+        if (r === "project" && a === "create") continue; // creating projects is the org's (project.create)
         assert.ok((PERMISSIONS as readonly string[]).includes(`${r}.${a}`), `${r}.${a} missing`);
       }
+    }
+  });
+
+  it("keeps running SQL on a data source apart from viewing it: Admins have it, Viewers don't", () => {
+    assert.ok(PROJECT_PERMISSIONS.includes("source.query"));
+    assert.deepEqual(requirementsOf("source.query").sort(), ["platform.access", "project.view", "source.view"]);
+    assert.ok(BUILT_IN_PROJECT_ROLES.project_admin.includes("source.query"));
+    assert.ok(!BUILT_IN_PROJECT_ROLES.project_viewer.includes("source.query"));
+    assert.ok(BUILT_IN_PROJECT_ROLES.project_viewer.includes("source.view"));
+  });
+
+  it("gives owned kinds only Create: access to each comes from its owner (30 Nov)", () => {
+    for (const r of ["dashboard", "report", "agent", "app"]) {
+      assert.ok((PERMISSIONS as readonly string[]).includes(`${r}.create`), `${r}.create missing`);
+      for (const a of ["view", "edit", "delete", "share", "disable"]) assert.ok(!(PERMISSIONS as readonly string[]).includes(`${r}.${a}`), `${r}.${a} is still there`);
     }
   });
 
@@ -63,11 +82,11 @@ describe("per-person limits", () => {
   it("take people powers away from one Admin, leaving everything else", () => {
     const got = permissionsOf({ ...admin, limits: [...PEOPLE_PERMISSIONS] });
     for (const p of PEOPLE_PERMISSIONS) assert.ok(!got.includes(p), p);
-    assert.ok(got.includes("project.create") && got.includes("source.edit"));
+    assert.ok(got.includes("project.create") && got.includes("email.send"));
   });
 
-  it("can take away any permission, not just people powers", () => {
-    assert.ok(!permissionsOf({ ...admin, limits: ["source.delete"] }).includes("source.delete"));
+  it("can take away any org permission, not just people powers", () => {
+    assert.ok(!permissionsOf({ ...admin, limits: ["project.delete"] }).includes("project.delete"));
   });
 
   it("only ever narrow: a limit naming something the role lacks gives nothing", () => {
@@ -76,7 +95,7 @@ describe("per-person limits", () => {
   });
 
   it("never touch an Owner, a custom role or the super admin", () => {
-    assert.deepEqual(permissionsOf({ role: "org_admin", roleKey: "owner", roleIsSystem: true, limits: ["members.view"] }).sort(), [...PERMISSIONS].sort());
+    assert.deepEqual(permissionsOf({ role: "org_admin", roleKey: "owner", roleIsSystem: true, limits: ["members.view"] }).sort(), [...ORG_PERMISSIONS].sort());
     assert.deepEqual(
       permissionsOf({ role: "member", roleKey: "analyst", roleIsSystem: false, customPermissions: ["platform.access", "members.view"], limits: ["members.view"] }).sort(),
       ["members.view", "platform.access"]
@@ -106,8 +125,9 @@ describe("what each permission requires", () => {
     for (const p of PERMISSIONS) if (p !== "platform.access") assert.ok(requirementsOf(p).includes("platform.access"), p);
   });
 
-  it("follows the chain: editing dashboards needs viewing them, viewing projects and signing in", () => {
-    assert.deepEqual(requirementsOf("dashboard.edit").sort(), ["dashboard.view", "platform.access", "project.view"]);
+  it("follows the chain: editing data sources needs viewing them, viewing projects and signing in", () => {
+    assert.deepEqual(requirementsOf("source.edit").sort(), ["platform.access", "project.view", "source.view"]);
+    assert.deepEqual(requirementsOf("dashboard.create").sort(), ["platform.access", "project.view"]);
     assert.deepEqual(requirementsOf("email.send").sort(), ["email.view", "platform.access"]);
     assert.deepEqual(requirementsOf("platform.access"), []);
   });
@@ -120,10 +140,10 @@ describe("what each permission requires", () => {
   it("names what is missing, or nothing when the set is whole", () => {
     assert.equal(missingRequirements([]), null);
     assert.equal(missingRequirements(["platform.access"]), null);
-    assert.equal(missingRequirements(["platform.access", "project.view", "dashboard.view", "dashboard.edit"]), null);
+    assert.equal(missingRequirements(["platform.access", "project.view", "source.view", "source.edit"]), null);
     assert.equal(
-      missingRequirements(["platform.access", "dashboard.edit"]),
-      '"Edit dashboards" needs "View dashboards", "View projects"'
+      missingRequirements(["platform.access", "source.edit"]),
+      '"Edit data sources" needs "View data sources", "Open the project"'
     );
     assert.match(missingRequirements(["members.edit"]) ?? "", /"Change users' name and email.*" needs "See users' details.*", "Sign in to the platform"/);
   });
@@ -133,9 +153,24 @@ describe("what each permission requires", () => {
       role: "member",
       roleKey: "lead",
       roleIsSystem: false,
-      customPermissions: ["platform.access", "dashboard.edit", "members.edit", "members.history", "project.view", "source.view"],
+      customPermissions: ["platform.access", "members.edit", "members.history", "email.send"],
     });
-    assert.deepEqual(got.sort(), ["members.history", "platform.access", "project.view", "source.view"]);
+    assert.deepEqual(got.sort(), ["members.history", "platform.access"]);
+  });
+
+  it("a custom org role holds org permissions only: project ones come from a project role", () => {
+    const got = permissionsOf({
+      role: "member",
+      roleKey: "lead",
+      roleIsSystem: false,
+      customPermissions: ["platform.access", "project.create", "project.view", "dashboard.edit"],
+    });
+    assert.deepEqual(got.sort(), ["platform.access", "project.create"]);
+  });
+
+  it("checks a project role within the project's permissions: signing in is the org role's", () => {
+    assert.equal(missingRequirements(["project.view", "source.view"], PROJECT_PERMISSIONS), null);
+    assert.match(missingRequirements(["source.edit"], PROJECT_PERMISSIONS) ?? "", /needs "View data sources", "Open the project"$/);
   });
 
   it("an Admin limited out of See users' details keeps no user action that needs it", () => {
@@ -170,12 +205,12 @@ describe("Everything needs Sign in to the platform", () => {
 });
 
 describe("built-in roles", () => {
-  it("an Owner holds the whole catalogue", () => {
-    assert.deepEqual([...BUILT_IN_ROLES.owner].sort(), [...PERMISSIONS].sort());
+  it("an Owner holds every org permission", () => {
+    assert.deepEqual([...BUILT_IN_ROLES.owner].sort(), [...ORG_PERMISSIONS].sort());
   });
 
-  it("every permission is deliberately given to Admins or withheld from them, never by accident", () => {
-    for (const p of PERMISSIONS) {
+  it("every org permission is deliberately given to Admins or withheld from them, never by accident", () => {
+    for (const p of ORG_PERMISSIONS) {
       const given = BUILT_IN_ROLES.admin.includes(p);
       const withheld = ADMIN_WITHHELD.includes(p);
       assert.ok(given !== withheld, `${p}: add it to ADMIN_PERMISSIONS or ADMIN_WITHHELD in lib/permissions.ts`);
@@ -231,8 +266,8 @@ describe("orgRoleOf", () => {
 });
 
 describe("permissionsOf", () => {
-  it("gives the platform super admin every permission", () => {
-    assert.deepEqual(permissionsOf({ role: "super_admin" }).sort(), [...PERMISSIONS].sort());
+  it("gives the platform super admin every org permission", () => {
+    assert.deepEqual(permissionsOf({ role: "super_admin" }).sort(), [...ORG_PERMISSIONS].sort());
   });
 
   it("gives a built-in role its list from code, ignoring role_permissions rows", () => {
@@ -242,7 +277,7 @@ describe("permissionsOf", () => {
   });
 
   it("treats an empty role_id as the role users.role implies", () => {
-    assert.ok(permissionsOf({ role: "org_admin", roleKey: null }).includes("source.edit"));
+    assert.ok(permissionsOf({ role: "org_admin", roleKey: null }).includes("project.create"));
     assert.deepEqual(permissionsOf({ role: "member", roleKey: null }), []);
   });
 
@@ -251,9 +286,9 @@ describe("permissionsOf", () => {
       role: "member",
       roleKey: "analyst",
       roleIsSystem: false,
-      customPermissions: ["platform.access", "project.view", "dashboard.view", "made.up", "members.manage", "sources.manage"],
+      customPermissions: ["platform.access", "email.view", "made.up", "members.manage", "sources.manage"],
     });
-    assert.deepEqual(got.sort(), ["dashboard.view", "platform.access", "project.view"]);
+    assert.deepEqual(got.sort(), ["email.view", "platform.access"]);
   });
 
   it("gives a custom role with no rows nothing", () => {

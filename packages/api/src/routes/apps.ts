@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { eq, and } from "drizzle-orm";
 import { apps, objects, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, hasPermission } from "../middleware/auth";
+import { authMiddleware, hasProjectPermission } from "../middleware/auth";
+import { roleAndPermissions } from "../lib/permissions";
 import {
   APP_OBJECT_TYPES,
   CREATE_PERMISSION,
@@ -18,6 +19,8 @@ import {
 import { projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
 import { OBJECT_ACTIONS } from "../lib/object-policy";
+import { ownsSameName, sameNameMessage } from "../lib/item-names";
+import { ownerNames } from "../lib/owner-names";
 
 const appsRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -65,12 +68,13 @@ function isSdkWrite(c: any): boolean {
   return c.get("tokenSource") === "sdk" && c.req.method !== "GET" && c.req.method !== "HEAD";
 }
 
-/** An app as returned: the app, plus who owns it, its status and the caller's level. */
-function shape(a: AppAccess) {
+/** An app as returned: the app, plus who owns it, its status and the caller's level. Lists pass `names` for `ownerName`. */
+function shape(a: AppAccess, names?: ReadonlyMap<string, string>) {
   return {
     ...a.app,
     projectName: a.projectName,
     ownerId: a.object.ownerId,
+    ...(names && { ownerName: (a.object.ownerId && names.get(a.object.ownerId)) ?? null }),
     createdBy: a.object.createdBy ?? a.app.createdBy,
     status: a.object.status,
     level: a.level,
@@ -93,7 +97,8 @@ async function requireLevel(
   if (!access) return { ok: false, response: c.json({ error: "App not found" }, 404) };
   if (!access.actions.includes(needed)) {
     await logRefusal(c, `needs ${needed} on this app`, { type: "object", id: access.object.id });
-    return { ok: false, response: c.json({ error: DENIED_APP }, 403) };
+    const error = needed === "handover" ? "Only the owner can transfer this" : DENIED_APP;
+    return { ok: false, response: c.json({ error }, 403) };
   }
   if (isSdkWrite(c)) return { ok: false, response: c.json({ error: "Not available to SDK sessions" }, 403) };
   return { ok: true, access };
@@ -120,6 +125,9 @@ appsRouter.post("/projects/:projectId/apps", authMiddleware, async (c) => {
   if (!name || !type) {
     return c.json({ error: "name and type are required" }, 400);
   }
+  if (typeof name !== "string" || !name.trim() || name.length > 255) {
+    return c.json({ error: "Invalid name" }, 400);
+  }
   if (!(APP_OBJECT_TYPES as readonly string[]).includes(type)) {
     return c.json({ error: "Invalid type" }, 400);
   }
@@ -131,13 +139,17 @@ appsRouter.post("/projects/:projectId/apps", authMiddleware, async (c) => {
   if (denied) return c.json({ error: denied }, 403);
   const caller = callerOf(c);
   const projectRights = await projectAccess(db, caller, projectId);
-  const canCreate = projectRights?.actions.includes("create") || hasPermission(c, CREATE_PERMISSION[type]);
+  const canCreate = projectRights?.actions.includes("create") || (await hasProjectPermission(c, projectId, CREATE_PERMISSION[type]));
   if (!canCreate || await projectActionDenied(db, caller, projectId, "create")) {
     return c.json({ error: "Not permitted to create this app in the project" }, 403);
   }
 
   const [project] = await db.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, projectId)).limit(1);
   if (!project) return c.json({ error: "Project not found" }, 404);
+  // The creator becomes its owner.
+  if (await ownsSameName(db, userId, name, { projectId, type })) {
+    return c.json({ error: sameNameMessage(type, name, "you") }, 409);
+  }
 
   const [app] = await db
     .insert(apps)
@@ -160,7 +172,8 @@ appsRouter.get("/projects/:projectId/apps", authMiddleware, async (c) => {
   if (denied) return c.json({ error: denied }, 403);
 
   const list = await accessibleApps(db, callerOf(c), projectId);
-  return c.json(list.map(shape));
+  const names = await ownerNames(db, list.map((a) => a.object.ownerId));
+  return c.json(list.map((a) => shape(a, names)));
 });
 
 /**
@@ -217,6 +230,11 @@ appsRouter.put("/apps/:appId", authMiddleware, async (c) => {
     if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 255) {
       return c.json({ error: "Invalid name" }, 400);
     }
+    // Checked against its owner, whoever renames it.
+    const { app, object } = checked.access;
+    if (object.ownerId && (await ownsSameName(db, object.ownerId, body.name, app))) {
+      return c.json({ error: sameNameMessage(app.type, body.name, object.ownerId === c.get("userId") ? "you" : "they") }, 409);
+    }
     updates.name = body.name;
   }
   if (body.type !== undefined) {
@@ -271,8 +289,9 @@ appsRouter.put("/apps/:appId", authMiddleware, async (c) => {
 
 /**
  * PUT /apps/:appId/owner — { userId }
- * Hand the app over to another active member of the same organization (needs
- * owner). The creator stays recorded as created_by.
+ * Transfer the app to another active member of the same organization. Only its
+ * current owner may (lib/objects.ts onlyOwnerHandsOver), not an org Owner or
+ * Admin. The creator stays recorded as created_by.
  */
 appsRouter.put("/apps/:appId/owner", authMiddleware, async (c) => {
   const db = c.get("db");
@@ -287,15 +306,23 @@ appsRouter.put("/apps/:appId/owner", authMiddleware, async (c) => {
     return c.json({ error: "userId must be a valid UUID" }, 400);
   }
   const [target] = await db
-    .select({ id: users.id })
+    .select({ id: users.id, role: users.role, roleId: users.roleId })
     .from(users)
     .where(and(eq(users.id, userId), eq(users.orgId, checked.access.orgId), eq(users.isActive, true)))
     .limit(1);
   if (!target) return c.json({ error: "The new owner must be an active user of this organization" }, 400);
+  // As for a project: an owner who can't sign in couldn't manage what they own.
+  if (!(await roleAndPermissions(db, target)).permissions.includes("platform.access")) {
+    return c.json({ error: "The new owner must be able to sign in to the platform" }, 400);
+  }
   // They must be able to reach the app's project, or they would own something they cannot see.
   const targetScope = await scopeOfUser(db, userId);
   if (!targetScope || !(await projectAllowed(db, targetScope, checked.access.app.projectId))) {
     return c.json({ error: "The new owner cannot reach this app's project. Add them to the project first." }, 400);
+  }
+  const { app } = checked.access;
+  if (await ownsSameName(db, userId, app.name, app)) {
+    return c.json({ error: sameNameMessage(app.type, app.name, "they") }, 409);
   }
 
   const [object] = await db

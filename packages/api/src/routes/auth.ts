@@ -435,7 +435,6 @@ auth.get("/me", authMiddleware, async (c) => {
         role,
         orgRole,
         permissions,
-        config: user.config,
       },
       organization: null,
       apps: [],
@@ -486,7 +485,6 @@ auth.get("/me", authMiddleware, async (c) => {
       permissions,
       projectScope: reachable ? "selected" : "all",
       projectIds: reachable ? [...reachable] : null,
-      config: user.config,
     },
     organization: org
       ? { id: org.id, name: org.name, slug: org.slug, icon: org.icon, defaultAppId: org.defaultAppId }

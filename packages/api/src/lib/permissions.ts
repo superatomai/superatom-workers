@@ -14,6 +14,7 @@ import { rolePermissions, roles, userPermissionLimits, users } from "../db/schem
 import type { Database } from "../db";
 import { logAccess } from "./access-log";
 import { writeTogether } from "./write-together";
+import type { BuiltInProjectRole } from "./project-roles";
 
 /** Every permission needs this one: without signing in, a person only uses the apps shared with them. */
 const SIGN_IN = "platform.access";
@@ -32,6 +33,18 @@ const crud = <R extends string>(resource: R, label: string, viewNeeds: string) =
     { key: `${resource}.delete` as `${R}.delete`, label: `Delete ${label}`, requires: [`${resource}.view`] },
   ] as const;
 
+/** Sharing one with others (within their own roles), as its own permission. */
+const share = <R extends string>(resource: R, label: string) =>
+  [{ key: `${resource}.share` as `${R}.share`, label: `Share ${label} with others`, requires: [`${resource}.view`] }] as const;
+
+/**
+ * An owned kind (dashboards, reports, chat agents, apps; 30 Nov, ownership first): a role only
+ * decides who may create them. Whoever creates one owns it and can do everything with it;
+ * anyone else gets access only when its owner shares it.
+ */
+const creates = <R extends string>(resource: R, label: string) =>
+  [{ key: `${resource}.create` as `${R}.create`, label: `Create ${label} (they own what they create)`, requires: [IN_A_PROJECT] }] as const;
+
 /**
  * Every permission a role can carry, as `resource.action`, grouped by module
  * with what each one allows: the list a role screen offers. Built-in roles take
@@ -46,46 +59,112 @@ const crud = <R extends string>(resource: R, label: string, viewNeeds: string) =
  * (and Admins, for org settings) in code (see FIXED below).
  *
  * `requires` lists what a permission needs to mean anything, one step only:
- * "Edit dashboards" needs "View dashboards", which needs "View projects", which
+ * "Edit dashboards" needs "View dashboards", which needs "Open the project", which
  * needs "Sign in to the platform". `requirementsOf` follows the chain. A role
  * must hold everything its permissions require; the role screen ticks it for you.
+ *
+ * `level` says where a permission applies. `org`: across the organization, held
+ * through the org role. `project`: inside one project, held through the person's
+ * role in that project (lib/project-roles.ts).
  */
 export const PERMISSION_CATALOGUE = [
   {
     module: "platform",
     label: "Platform",
+    level: "org",
     permissions: [{ key: "platform.access", label: "Sign in to the platform", requires: [] }],
   },
   {
     module: "members",
     label: "Users",
+    level: "org",
     permissions: [
       { key: "members.view", label: "See users' details: access configuration, external roles and access history", requires: [SIGN_IN] },
       { key: "members.history", label: "See the access log: who gave or took away whose access, and when", requires: [SIGN_IN] },
       { key: "members.create", label: "Add users", requires: ["members.view"] },
       { key: "members.edit", label: "Change users' name and email, deactivate and reactivate them", requires: ["members.view"] },
-      { key: "members.assign", label: "Give users a role and choose their projects", requires: ["members.view"] },
+      // On the org Users page only: inside a project, managing its users is the project role's (project.users).
+      { key: "members.assign", label: "Give users a role and choose their projects (from the organization's Users page)", requires: ["members.view"] },
       { key: "members.data_rules", label: "Set users' access configuration", requires: ["members.view"] },
       { key: "members.reset_password", label: "Reset users' passwords", requires: ["members.view"] },
     ],
   },
-  { module: "projects", label: "Projects", permissions: crud("project", "projects", SIGN_IN) },
-  { module: "sources", label: "Data sources", permissions: crud("source", "data sources", IN_A_PROJECT) },
-  { module: "dashboards", label: "Dashboards", permissions: crud("dashboard", "dashboards", IN_A_PROJECT) },
-  { module: "reports", label: "Reports", permissions: crud("report", "reports", IN_A_PROJECT) },
-  { module: "agents", label: "Chat agents", permissions: crud("agent", "chat agents", IN_A_PROJECT) },
-  { module: "apps", label: "Apps", permissions: crud("app", "mobile apps", IN_A_PROJECT) },
+  {
+    // Making and removing projects is the organization's; the project's own creator may also delete it.
+    module: "projects",
+    label: "Projects",
+    level: "org",
+    permissions: [
+      { key: "project.create", label: "Create projects", requires: [SIGN_IN] },
+      { key: "project.delete", label: "Delete projects", requires: [SIGN_IN] },
+    ],
+  },
+  {
+    module: "project",
+    label: "This project",
+    level: "project",
+    permissions: [
+      { key: "project.view", label: "Open the project", requires: [SIGN_IN] },
+      { key: "project.edit", label: "Change the project's name, description and settings", requires: [IN_A_PROJECT] },
+      { key: "project.users", label: "Manage this project's users and their roles in it", requires: [IN_A_PROJECT] },
+    ],
+  },
+  // Data sources are shared resources: role-based, with sharing as its own permission. Writing SQL is
+  // apart from viewing (as in Metabase, Looker): custom SQL can get around row and column rules.
+  {
+    module: "sources",
+    label: "Data sources",
+    level: "project",
+    permissions: [
+      ...crud("source", "data sources", IN_A_PROJECT),
+      ...share("source", "data sources"),
+      { key: "source.query", label: "Run SQL queries on data sources", requires: ["source.view"] },
+    ],
+  },
+  // Owned kinds: a role only decides who creates them (access to each comes from its owner).
+  { module: "dashboards", label: "Dashboards", level: "project", permissions: creates("dashboard", "dashboards") },
+  {
+    module: "reports",
+    label: "Reports",
+    level: "project",
+    permissions: [
+      ...creates("report", "reports"),
+      // Emailing sends the data out of the platform, so it is its own permission.
+      { key: "report.send", label: "Email reports (send now or on a schedule)", requires: [IN_A_PROJECT] },
+    ],
+  },
+  { module: "agents", label: "Chat agents", level: "project", permissions: creates("agent", "chat agents") },
+  { module: "apps", label: "Apps", level: "project", permissions: creates("app", "mobile apps") },
   {
     module: "model",
     label: "Data model",
+    level: "project",
     permissions: [
-      { key: "model.view", label: "View the data model (graph, concepts, intents)", requires: [IN_A_PROJECT] },
-      { key: "model.edit", label: "Edit, review and publish the data model", requires: ["model.view"] },
+      { key: "model.view", label: "See the data model (schema and semantic models)", requires: [IN_A_PROJECT] },
+      { key: "model.edit", label: "Edit the data model", requires: ["model.view"] },
+    ],
+  },
+  {
+    module: "graph",
+    label: "Knowledge graph",
+    level: "project",
+    permissions: [
+      { key: "graph.view", label: "See the knowledge graph (domains and concepts)", requires: [IN_A_PROJECT] },
+      // Domains and concepts are owned like dashboards (1 Dec): changing one comes from its owner's
+      // share; publishing is the project's Admins' alone.
+      { key: "domain.create", label: "Create domains (they own what they create)", requires: ["graph.view"] },
+      { key: "concept.create", label: "Create concepts (they own what they create)", requires: ["graph.view"] },
+      // The two built-in domains have no owner to share them: this role permission gives Edit on both.
+      { key: "instructions.edit", label: "Write and edit the shared and default instructions", requires: ["graph.view"] },
+      { key: "graph.export", label: "Export the knowledge graph", requires: ["graph.view"] },
+      // Import creates what's new (owned by the importer) and changes only what they may edit.
+      { key: "graph.import", label: "Import into the knowledge graph", requires: ["domain.create", "concept.create"] },
     ],
   },
   {
     module: "design",
     label: "Design system",
+    level: "project",
     permissions: [
       { key: "design.view", label: "View the design system", requires: [IN_A_PROJECT] },
       { key: "design.edit", label: "Edit the design system", requires: ["design.view"] },
@@ -94,6 +173,7 @@ export const PERMISSION_CATALOGUE = [
   {
     module: "releases",
     label: "Programs and updates",
+    level: "project",
     permissions: [
       { key: "program.view", label: "View dashboard programs", requires: [IN_A_PROJECT] },
       { key: "program.publish", label: "Publish, unpublish and pin dashboard programs", requires: ["program.view"] },
@@ -104,6 +184,7 @@ export const PERMISSION_CATALOGUE = [
   {
     module: "feedback",
     label: "Feedback",
+    level: "project",
     permissions: [
       { key: "feedback.view", label: "View feedback", requires: [IN_A_PROJECT] },
       { key: "feedback.triage", label: "Set feedback resolutions", requires: ["feedback.view"] },
@@ -113,6 +194,7 @@ export const PERMISSION_CATALOGUE = [
     // Organization-wide reports (a project is only a filter), so no project needed.
     module: "analytics",
     label: "Analytics",
+    level: "org",
     permissions: [
       { key: "analytics.view", label: "See analytics, usage and checklist reports", requires: [SIGN_IN] },
       { key: "analytics.export", label: "Export analytics", requires: ["analytics.view"] },
@@ -123,6 +205,7 @@ export const PERMISSION_CATALOGUE = [
     // that project; routes/emails.ts checks it, as it depends on the project picked.
     module: "emails",
     label: "Emails",
+    level: "org",
     permissions: [
       { key: "email.view", label: "View organization emails", requires: [SIGN_IN] },
       { key: "email.send", label: "Write, schedule and send organization emails", requires: ["email.view"] },
@@ -135,43 +218,42 @@ export const PERMISSIONS = PERMISSION_CATALOGUE.flatMap((m) => m.permissions.map
 
 export type Permission = (typeof PERMISSION_CATALOGUE)[number]["permissions"][number]["key"];
 
+export type PermissionLevel = "org" | "project";
+const permissionsAt = (level: PermissionLevel) =>
+  PERMISSION_CATALOGUE.filter((m) => m.level === level).flatMap((m) => m.permissions.map((p) => p.key)) as Permission[];
+/** Permissions held through the org role: across the organization. */
+export const ORG_PERMISSIONS: readonly Permission[] = permissionsAt("org");
+/** Permissions held through a person's role in one project. */
+export const PROJECT_PERMISSIONS: readonly Permission[] = permissionsAt("project");
+
 export type BuiltInRole = "owner" | "admin" | "member";
 
 /**
- * What an Admin holds, written out on purpose rather than "everything": a
- * permission added to the catalogue later goes to the Owner only, until someone
- * deliberately adds it here (or to ADMIN_WITHHELD). A test checks every
- * permission is in one list or the other, so none is decided by accident.
+ * What an Admin holds of the org permissions, written out on purpose rather than
+ * "everything": an org permission added later goes to the Owner only, until
+ * someone deliberately adds it here (or to ADMIN_WITHHELD). A test checks every
+ * org permission is in one list or the other, so none is decided by accident.
+ * In every project an Admin (like the Owner) is project Admin: lib/project-roles.ts.
  */
 const ADMIN_PERMISSIONS: readonly Permission[] = [
   "platform.access",
   "members.view", "members.history", "members.create", "members.edit", "members.assign", "members.data_rules", "members.reset_password",
-  "project.view", "project.create", "project.edit", "project.delete",
-  "source.view", "source.create", "source.edit", "source.delete",
-  "dashboard.view", "dashboard.create", "dashboard.edit", "dashboard.delete",
-  "report.view", "report.create", "report.edit", "report.delete",
-  "agent.view", "agent.create", "agent.edit", "agent.delete",
-  "app.view", "app.create", "app.edit", "app.delete",
-  "model.view", "model.edit",
-  "design.view", "design.edit",
-  "program.view", "program.publish",
-  "update.view", "update.apply",
-  "feedback.view", "feedback.triage",
+  "project.create", "project.delete",
   "analytics.view", "analytics.export",
   "email.view", "email.send",
 ];
 
-/** Permissions deliberately kept from Admins (the Owner's alone). None today. */
+/** Org permissions deliberately kept from Admins (the Owner's alone). None today. */
 export const ADMIN_WITHHELD: readonly Permission[] = [];
 
 /**
- * What each built-in role may do from the catalogue. The Owner holds all of it;
+ * The org permissions each built-in org role holds. The Owner holds all of them;
  * an Admin holds ADMIN_PERMISSIONS; what else separates them is FIXED, below.
  * Members use the runtime only. One Admin can hold less: the Owner's per-person
- * limits (user_permission_limits).
+ * limits (user_permission_limits). Inside projects: lib/project-roles.ts.
  */
 export const BUILT_IN_ROLES: Record<BuiltInRole, readonly Permission[]> = {
-  owner: PERMISSIONS,
+  owner: ORG_PERMISSIONS,
   admin: ADMIN_PERMISSIONS,
   member: [],
 };
@@ -204,11 +286,14 @@ export function requirementsOf(permission: string): string[] {
 
 /**
  * Why a set of permissions is incomplete, or null. For example:
- * `"Edit dashboards" needs "View dashboards", "View projects"`.
+ * `"Edit dashboards" needs "View dashboards", "Open the project"`.
+ *
+ * `within`: only requirements at this level count. A project role is checked
+ * within PROJECT_PERMISSIONS: signing in is its holder's org role's business.
  */
-export function missingRequirements(held: readonly string[]): string | null {
+export function missingRequirements(held: readonly string[], within: readonly string[] = PERMISSIONS): string | null {
   const problems = held.flatMap((permission) => {
-    const missing = requirementsOf(permission).filter((needed) => !held.includes(needed));
+    const missing = requirementsOf(permission).filter((needed) => within.includes(needed) && !held.includes(needed));
     if (!missing.length) return [];
     const name = (key: string) => `"${LABEL.get(key) ?? key}"`;
     return [`${name(permission)} needs ${missing.map(name).join(", ")}`];
@@ -218,10 +303,13 @@ export function missingRequirements(held: readonly string[]): string | null {
 
 /**
  * Only the permissions whose requirements are all held. A role saved before the
- * rules may hold one without what it needs: it grants nothing.
+ * rules may hold one without what it needs: it grants nothing. `within`: as in
+ * missingRequirements.
  */
-function withRequirementsMet(held: Permission[]): Permission[] {
-  return held.filter((permission) => requirementsOf(permission).every((needed) => held.includes(needed as Permission)));
+export function withRequirementsMet(held: Permission[], within: readonly string[] = PERMISSIONS): Permission[] {
+  return held.filter((permission) =>
+    requirementsOf(permission).every((needed) => !within.includes(needed) || held.includes(needed as Permission))
+  );
 }
 
 /** Roles that manage other members; only the Owner gives, changes or removes them. */
@@ -263,9 +351,9 @@ export function orgRoleOf(user: { role: UserRoleKind; roleKey?: string | null })
 }
 
 /**
- * The permissions a user holds. The platform super admin holds all of them; a
- * built-in role holds its list from BUILT_IN_ROLES; a custom role holds its rows
- * (passed in as `customPermissions`).
+ * The org permissions a user holds (inside a project: lib/project-roles.ts). The
+ * platform super admin holds all of them; a built-in role holds its list from
+ * BUILT_IN_ROLES; a custom role holds its rows (passed in as `customPermissions`).
  */
 export function permissionsOf(user: {
   role: UserRoleKind;
@@ -275,16 +363,17 @@ export function permissionsOf(user: {
   /** Per-person limits (user_permission_limits): removed, applied to Admins only. */
   limits?: readonly string[] | null;
 }): Permission[] {
-  if (user.role === "super_admin") return [...PERMISSIONS];
+  if (user.role === "super_admin") return [...ORG_PERMISSIONS];
   const key = orgRoleOf(user);
   if (!user.roleKey || user.roleIsSystem) {
     const builtIn = [...(BUILT_IN_ROLES[key as BuiltInRole] ?? [])];
     // Limits only narrow an Admin; an Owner always holds everything.
     return key === "admin" && user.limits?.length ? withRequirementsMet(builtIn.filter((p) => !user.limits!.includes(p))) : builtIn;
   }
-  // Only what is still in the catalogue: a permission renamed or retired since
-  // the role was saved grants nothing.
-  return withRequirementsMet((user.customPermissions ?? []).filter((p): p is Permission => (PERMISSIONS as readonly string[]).includes(p)));
+  // Only org permissions still in the catalogue: a permission renamed or retired
+  // since the role was saved grants nothing, and project permissions come from
+  // a project role.
+  return withRequirementsMet((user.customPermissions ?? []).filter((p): p is Permission => (ORG_PERMISSIONS as readonly string[]).includes(p)));
 }
 
 /** The `users.role` value an organization role is stored with. */
@@ -336,7 +425,7 @@ export async function resolveRole(db: Database, orgId: string, value: unknown): 
   const [row] = await db
     .select({ id: roles.id, key: roles.key })
     .from(roles)
-    .where(and(eq(roles.orgId, orgId), eq(roles.isSystem, false), UUID_RE.test(value) ? eq(roles.id, value) : eq(roles.key, value)))
+    .where(and(eq(roles.orgId, orgId), eq(roles.scope, "org"), eq(roles.isSystem, false), UUID_RE.test(value) ? eq(roles.id, value) : eq(roles.key, value)))
     .limit(1);
   if (!row) return null;
   const custom = (await db.select({ p: rolePermissions.permission }).from(rolePermissions).where(eq(rolePermissions.roleId, row.id))).map((r) => r.p);
@@ -359,7 +448,7 @@ export function mayGrantRole(held: readonly string[], role: { permissions: reado
 }
 
 /** The id of a built-in role's row; null when the migration has not added it yet. */
-export async function builtInRoleId(db: Database, key: BuiltInRole): Promise<string | null> {
+export async function builtInRoleId(db: Database, key: BuiltInRole | BuiltInProjectRole): Promise<string | null> {
   const [row] = await db
     .select({ id: roles.id })
     .from(roles)

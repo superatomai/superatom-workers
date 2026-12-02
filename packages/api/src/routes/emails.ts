@@ -3,7 +3,7 @@ import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { emailApiKeys, emailAttachments, emailBranding, emailCampaigns, emailSends, emailUnsubscribes, organizations, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, hasPermission, requireReadWrite, orgScopeGuard } from "../middleware/auth";
+import { authMiddleware, hasProjectPermission, requireReadWrite, orgScopeGuard } from "../middleware/auth";
 import { assertProjectAccess, type AppContext } from "../lib/project-access";
 import { checkObject, deleteObject, signObjectUrl } from "../lib/r2-objects";
 import { fromAddress, sendEmail } from "../lib/email";
@@ -94,7 +94,9 @@ async function readCampaign(
       const access = await assertProjectAccess(c, audience.projectId);
       if (!access.ok) return { ok: false, error: access.error };
       if (access.orgId !== orgId) return { ok: false, error: "Project not found in this organization" };
-      if (!hasPermission(c, "project.view")) return { ok: false, error: 'Emailing a project\'s users needs "View projects"' };
+      if (!(await hasProjectPermission(c, audience.projectId, "project.view"))) {
+        return { ok: false, error: 'Emailing a project\'s users needs "Open the project" in it' };
+      }
     }
     value.audience = audience;
   }

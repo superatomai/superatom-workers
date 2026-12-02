@@ -239,6 +239,12 @@ export async function logChange(
   });
 }
 
+/** One of the two built-in domains: the shared instructions (meta.shared) or the default (meta.fallback). */
+export const isBuiltIn = (n: { name: string; meta: unknown }): boolean => {
+  const meta = (n.meta ?? {}) as { shared?: boolean; fallback?: boolean };
+  return !!meta.shared || !!meta.fallback || ["shared", "generic"].includes(n.name.toLowerCase());
+};
+
 // ─── Writes ─────────────────────────────────────────────
 
 export const nodeHash = (f: NodeProposal["fields"]) =>

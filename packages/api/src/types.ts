@@ -120,4 +120,6 @@ export type AppVariables = {
   tokenSource: "app" | "sdk";
   /** The project in the path with the caller's access to it, looked up once by the project routes' guard. */
   projectAccess?: ProjectAccess | null;
+  /** The caller's permissions in each project asked about so far (middleware/auth.ts projectPermissions). */
+  projectPermissions?: Map<string, readonly string[]>;
 };

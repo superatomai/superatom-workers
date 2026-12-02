@@ -20,7 +20,6 @@ import projectsRoutes from "./routes/projects";
 import appsRoutes from "./routes/apps";
 import permissionsRoutes from "./routes/permissions";
 import accessRoutes from "./routes/access";
-import objectRolesRoutes from "./routes/object-roles";
 import myAppsRoutes from "./routes/my-apps";
 import uploadRoutes from "./routes/upload";
 import sourceUploadRoutes from "./routes/source-upload";
@@ -144,7 +143,6 @@ app.route("/admin/super-admins", superAdminUsersRoutes); // super admin only: ad
 app.route("/orgs", orgRoutes);
 app.route("/orgs/:orgId/users", usersRoutes);
 app.route("/orgs/:orgId/roles", rolesRoutes);
-app.route("/orgs/:orgId/object-roles", objectRolesRoutes);
 app.route("/orgs/:orgId/access-log", accessLogRoutes); // who changed whose access, for the Owner and Admins
 app.route("/orgs/:orgId/projects", projectsRoutes);
 app.route("/orgs/:orgId/emails/messages", emailMessagesRoutes); // email API key, so before emailsRoutes' login middleware

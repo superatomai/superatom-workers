@@ -12,6 +12,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { projectPrograms, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authenticateRequest } from "../middleware/auth";
+import { projectPermissionsIn } from "../lib/project-roles";
 import type { AppContext } from "../lib/project-access";
 import { builtKey, currentRows, draftsFor, engineView, parseRegistration, pinPlan, pinsOf, publishPlan, sourceKey, unpublishPlan, type FlagChanges } from "../lib/programs/catalogue";
 import { notifyPrograms } from "../lib/programs/notify";
@@ -45,7 +46,13 @@ async function caller(c: AppContext, projectId: string, opts: { adminOnly: boole
   if (!(await projectAllowed(db, { userId: auth.userId, userRole: auth.role, orgRole: auth.orgRole, projectScope: auth.projectScope }, projectId))) {
     return { ok: false, status: 403, error: "Not permitted for this project" };
   }
-  if (opts.adminOnly && !auth.permissions.includes("program.publish")) return { ok: false, status: 403, error: "Forbidden: requires program.publish" };
+  if (opts.adminOnly) {
+    // Publishing is the caller's role in this project (lib/project-roles.ts).
+    const held = (await projectPermissionsIn(db, {
+      userId: auth.userId, orgRole: auth.orgRole, orgPermissions: auth.permissions,
+    }, [projectId])).get(projectId) ?? [];
+    if (!held.includes("program.publish")) return { ok: false, status: 403, error: "Forbidden: requires program.publish in this project" };
+  }
   const [u] = await db.select({ email: users.email }).from(users).where(eq(users.id, auth.userId)).limit(1);
   return { ok: true, caller: { kind: "user", userId: auth.userId, email: u?.email ?? auth.userId, role: auth.role, orgId: auth.orgId }, orgId: project.orgId };
 }
