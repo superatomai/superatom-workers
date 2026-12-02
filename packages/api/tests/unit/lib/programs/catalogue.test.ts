@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { builtKey, draftsFor, engineView, liveVersions, parseRegistration, sourceKey, currentRows, pinPlan, pinsOf, publishPlan, unpublishPlan, removePlan } from "../../../../src/lib/programs/catalogue";
+import { adminView, builtKey, draftsFor, engineView, liveVersions, parseRegistration, sourceKey, currentRows, pinPlan, pinsOf, publishPlan, unpublishPlan, removePlan } from "../../../../src/lib/programs/catalogue";
 
 const H = "a".repeat(64);
 const base = { name: "orders-kpi", version: "1.2.0", hash: H, bytes: 1234, manifest: { name: "orders-kpi", version: "1.2.0", server: true } };
@@ -83,6 +83,40 @@ describe("draftsFor", () => {
   });
   it("engineView carries only what an engine needs", () => {
     assert.deepEqual(Object.keys(engineView(row("a", "1.0.0"), true)), ["name", "version", "hash", "bytes", "manifest", "publishedAt", "draft", "pinned"]);
+  });
+
+  describe("adminView: what the console and the sa tool read", () => {
+    const SRC = "ab".repeat(32);
+    const full = (patch: Record<string, unknown> = {}) => ({
+      ...row("orders", "1.2.0", { publishedAt: "2026-10-05T00:00:00Z", current: true, pinned: false }),
+      commit: "c".repeat(40), builtBy: "dev@example.invalid", publishedBy: "boss@example.invalid", notes: "n",
+      sourceKey: "p/orders/1.2.0/x.src.tar.gz", sourceHash: SRC, sourceBytes: 4160,
+      manifest: { title: "Orders", description: "d", visibility: { prompt: true }, server: true, web: true }, ...patch,
+    });
+    it("keeps every field it had, in the same shape, and adds the source's hash and size", () => {
+      const v = adminView(full(), true);
+      assert.deepEqual(Object.keys(v), ["id", "name", "version", "hash", "bytes", "status", "live", "current", "pinned", "commit", "builtBy", "uploadedAt", "publishedBy", "publishedAt", "notes", "creatorId", "hasSource", "sourceHash", "sourceBytes", "title", "description", "default", "server", "web"]);
+      assert.deepEqual([v.live, v.current, v.hasSource, v.sourceHash, v.sourceBytes], [true, true, true, SRC, 4160]);
+      assert.deepEqual([v.title, v.description, v.default, v.server, v.web], ["Orders", "d", true, true, true]);
+    });
+    it("shows no hash or size for a build that has no source, so a reader never expects a file that is not there", () => {
+      const v = adminView(full({ sourceKey: null, sourceHash: SRC, sourceBytes: 4160 }), false);
+      assert.deepEqual([v.hasSource, v.sourceHash, v.sourceBytes], [false, null, null]);
+      const none = adminView(full({ sourceKey: null, sourceHash: null, sourceBytes: null }), false);
+      assert.deepEqual([none.hasSource, none.sourceHash, none.sourceBytes], [false, null, null]);
+    });
+    it("does not invent a hash when the source exists but the catalogue never recorded one", () => {
+      const v = adminView(full({ sourceHash: null, sourceBytes: null }), false);
+      assert.deepEqual([v.hasSource, v.sourceHash, v.sourceBytes], [true, null, null]);
+    });
+    it("an empty commit is null, as before; older manifests still read through `default` and a web object", () => {
+      assert.equal(adminView(full({ commit: "" }), false).commit, null);
+      const old = adminView(full({ manifest: { title: "T", default: true, web: { kind: "dashboard" } } }), false);
+      assert.deepEqual([old.default, old.web], [true, true]);
+    });
+    it("never gives an engine these fields: engineView is unchanged", () => {
+      for (const k of ["sourceHash", "sourceBytes", "hasSource", "commit", "builtBy"]) assert.ok(!(k in engineView(full(), false)), k);
+    });
   });
 });
 
