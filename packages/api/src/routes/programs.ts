@@ -253,10 +253,11 @@ router.post("/pin", async (c) => {
 
 router.get("/:hash/download", async (c) => {
   const projectId = c.req.param("projectId")!;
-  const who = await caller(c, projectId, { adminOnly: false });
+  const source = c.req.query("source") === "1";
+  // A build runs in everyone's browser, but its source is the project's code: admins and the engine only.
+  const who = await caller(c, projectId, { adminOnly: source });
   if (!who.ok) return c.json({ error: who.error }, who.status);
   const hash = (c.req.param("hash") ?? "").toLowerCase();
-  const source = c.req.query("source") === "1";
   const db = c.get("db");
   const [row] = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.hash, hash))).limit(1);
   if (!row || row.status === "pending") return c.json({ error: "No such program build" }, 404);

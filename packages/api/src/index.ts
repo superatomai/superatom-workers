@@ -32,6 +32,7 @@ import speechRoutes from "./routes/speech";
 import answerFeedbackRoutes from "./routes/answer-feedback";
 import feedbackRoutes from "./routes/product-feedback";
 import sdkAuthRoutes from "./routes/sdk-auth";
+import cliAuthRoutes from "./routes/cli-auth";
 import graphRoutes from "./routes/graph";
 import releaseRoutes from "./routes/releases";
 import programsRoutes from "./routes/programs";
@@ -140,6 +141,7 @@ app.route("/auth", authRoutes);
 app.route("/auth/sso", ssoRoutes);
 app.route("/auth/sso/saml", samlRoutes);
 app.route("/auth/sdk", sdkAuthRoutes);
+app.route("/auth/cli", cliAuthRoutes); // the `sa` tool: keys made by signing in in the browser
 app.route("/admin/super-admins", superAdminUsersRoutes); // super admin only: add another super admin
 app.route("/orgs", orgRoutes);
 app.route("/orgs/:orgId/users", usersRoutes);
