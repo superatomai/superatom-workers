@@ -204,6 +204,37 @@ export function draftsFor<T extends CatalogueRow>(rows: T[], creatorId: string |
   return [...newest.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** A catalogue row as the console and the `sa` tool see it: the row, plus who made it and where its source is. */
+export interface AdminRow extends CatalogueRow {
+  commit: string | null;
+  builtBy: string | null;
+  publishedBy: string | null;
+  notes: string | null;
+  sourceKey: string | null;
+  sourceHash: string | null;
+  sourceBytes: number | null;
+}
+
+/**
+ * What a signed-in person (the console, the `sa` tool) is shown per build. `sourceHash` and `sourceBytes` are the source
+ * archive's own checksum and size, so a downloaded copy can be checked; they are null when there is no source, so a reader
+ * is never told to expect a file that is not there. Engines never get this view (see `engineView`).
+ */
+export function adminView(r: AdminRow, live: boolean) {
+  const m = r.manifest as any;
+  const hasSource = Boolean(r.sourceKey);
+  return {
+    id: r.id, name: r.name, version: r.version, hash: r.hash, bytes: r.bytes, status: r.status,
+    live, current: Boolean(r.current), pinned: Boolean(r.pinned),
+    commit: r.commit || null, builtBy: r.builtBy, uploadedAt: r.uploadedAt, publishedBy: r.publishedBy, publishedAt: r.publishedAt,
+    notes: r.notes, creatorId: r.creatorId, hasSource,
+    sourceHash: hasSource ? r.sourceHash ?? null : null, sourceBytes: hasSource ? r.sourceBytes ?? null : null,
+    title: m?.title ?? null, description: m?.description ?? null,
+    // Manifest v2: `visibility.prompt` replaced `default`, `web` is a boolean (older rows still carry `default` / `web.kind`).
+    default: Boolean(m?.visibility?.prompt ?? m?.default), server: Boolean(m?.server), web: Boolean(m?.web),
+  };
+}
+
 /** What an engine needs per program, nothing it should not have. */
 export function engineView<T extends CatalogueRow>(r: T, draft = false) {
   return { name: r.name, version: r.version, hash: r.hash, bytes: r.bytes, manifest: r.manifest, publishedAt: r.publishedAt, draft, pinned: Boolean(r.pinned) };
