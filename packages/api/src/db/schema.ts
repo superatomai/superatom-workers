@@ -450,6 +450,40 @@ export const apiKeysRelations = relations(apiKeys, ({ one }) => ({
   }),
 }));
 
+// ─── Personal keys (the `sa` command line tool) ─────────
+
+/**
+ * A key a person made for the `sa` tool, by signing in in the browser and allowing it
+ * (routes/cli-auth.ts). It acts as that person and nothing more: the API reads the person's
+ * role from `users` on every request, so a key never holds more than its owner holds now,
+ * and a deactivated account's keys stop working at once.
+ *
+ * Only the SHA-256 of the key is kept; the key itself is shown once, to the tool. `code_id`
+ * is the one-time sign-in code the key came from: unique, so a code makes one key at most.
+ *
+ * Created by hand on production first (scripts/sql/person-keys.sql), because the migration
+ * numbers are taken on the permissions branch; the migration is added there.
+ */
+export const personKeys = pgTable(
+  "person_keys",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    orgId: uuid("org_id").references(() => organizations.id, { onDelete: "set null" }),
+    /** What the person called it, or the machine it was made on ("sa on laptop"). */
+    name: varchar("name", { length: 120 }).notNull(),
+    /** The first characters of the key, so a list can tell keys apart. */
+    keyPrefix: varchar("key_prefix", { length: 16 }).notNull(),
+    keyHash: varchar("key_hash", { length: 64 }).notNull().unique(),
+    codeId: uuid("code_id").notNull().unique(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [index("person_keys_user_idx").on(table.userId)]
+);
+
 // ─── SSO Configs ────────────────────────────────────────
 
 export const ssoConfigs = pgTable("sso_configs", {
