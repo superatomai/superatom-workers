@@ -11,7 +11,7 @@ import { chatAnalytics, files, projects } from "../db/schema";
  */
 export const projectOrgSql = sql<string | null>`coalesce((select ${projects.orgId} from ${projects} where ${projects.id} = ${chatAnalytics.projectId}), ${chatAnalytics.orgId})`;
 
-const TYPES = ["chat_agent", "dashboard", "report"] as const;
+const TYPES = ["chat_agent", "dashboard", "report", "workflow"] as const;
 type AnalyticsType = (typeof TYPES)[number];
 
 /**
@@ -30,7 +30,7 @@ export function typeCondition(param: string | undefined) {
   return list.length === 1 ? eq(chatAnalytics.type, list[0]) : inArray(chatAnalytics.type, list);
 }
 
-const STATUSES = ["success", "error", "aborted"] as const;
+const STATUSES = ["success", "error", "aborted", "used"] as const;
 type AnalyticsStatus = (typeof STATUSES)[number];
 
 /**

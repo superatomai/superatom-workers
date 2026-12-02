@@ -13,7 +13,7 @@ import { projectPrograms, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authenticateRequest } from "../middleware/auth";
 import type { AppContext } from "../lib/project-access";
-import { builtKey, currentRows, draftsFor, engineView, parseRegistration, pinPlan, pinsOf, publishPlan, sourceKey, unpublishPlan, type FlagChanges } from "../lib/programs/catalogue";
+import { builtKey, currentRows, draftsFor, engineView, parseRegistration, pinPlan, pinsOf, publishPlan, removePlan, sourceKey, unpublishPlan, type FlagChanges } from "../lib/programs/catalogue";
 import { notifyPrograms } from "../lib/programs/notify";
 
 const router = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -199,6 +199,26 @@ async function setPublished(c: AppContext, projish: boolean) {
 }
 router.post("/:id/publish", (c) => setPublished(c, true));
 router.post("/:id/unpublish", (c) => setPublished(c, false));
+
+/** Remove a program from the project: every published build of the name is unpublished in one go. */
+router.post("/remove", async (c) => {
+  const projectId = c.req.param("projectId")!;
+  const who = await caller(c, projectId, { adminOnly: true });
+  if (!who.ok) return c.json({ error: who.error }, who.status);
+  const body = await c.req.json<{ name?: unknown }>().catch(() => null);
+  const name = typeof body?.name === "string" ? body.name : "";
+  if (!name) return c.json({ error: "name is required" }, 400);
+  const db = c.get("db");
+  const mine = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, name)));
+  if (!mine.length) return c.json({ error: "Program not found" }, 404);
+  const plan = removePlan(mine, name);
+  for (const id of plan.ids) {
+    await db.update(projectPrograms).set({ publishedAt: null, publishedBy: null, status: "unpublished" }).where(eq(projectPrograms.id, id));
+  }
+  await applyFlags(db, plan.changes);
+  if (plan.ids.length) runLater(c, notifyPrograms(c.env, projectId));
+  return c.json({ name, unpublished: plan.ids.length });
+});
 
 router.post("/pin", async (c) => {
   const projectId = c.req.param("projectId")!;
