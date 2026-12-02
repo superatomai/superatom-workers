@@ -87,17 +87,15 @@ export const users = pgTable(
      * platform super admin always reach every project (lib/project-scope.ts).
      */
     projectScope: varchar("project_scope", { length: 16 }).default("all").notNull(),
+    // For "all" projects: their role in every project that doesn't set one (built-in only).
+    allProjectsRoleId: uuid("all_projects_role_id").references((): AnyPgColumn => roles.id, { onDelete: "set null" }),
     isActive: boolean("is_active").default(true).notNull(),
     /**
-     * Data-access config: row filters the relay stamps on every request.
-     *
-     * SDK sign-ins never write here. What the customer sends as `access` travels
-     * in the access token instead (routes/sdk-auth.ts), so their latest word
-     * applies to that session and nothing we stored can go stale against it.
-     * This column is the platform's own: an admin sets it, and the relay uses it
-     * only for sessions whose token carries no access.
+     * NO LONGER USED: the old global (all-projects) access configuration. Access
+     * configuration is set per project now (user_project_access_configs); nothing
+     * reads or writes this. Kept until it is dropped in a later cleanup.
      */
-    config: jsonb("config"), // free-form per-user config
+    config: jsonb("config"),
     /**
      * The user's role names in the CUSTOMER's own system (e.g. ["sales_manager"]),
      * as sent in the `roles` claim of an SDK sign-in. A list, since a user can hold
@@ -131,21 +129,27 @@ export const roles = pgTable(
   "roles",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    // Whose role it is. Built-in roles: neither. A custom org role: its org. A
+    // custom project role: its org AND its project (it exists only in that project).
     orgId: uuid("org_id").references(() => organizations.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").references((): AnyPgColumn => projects.id, { onDelete: "cascade" }),
     key: varchar("key", { length: 64 }).notNull(),
     name: varchar("name", { length: 255 }).notNull(),
     description: text("description"),
     isSystem: boolean("is_system").default(false).notNull(),
     // Where the role applies: `org` (Owner, Admin, Member and custom roles: what
-    // an organization hands out) or `platform` (super_admin: access to every
-    // organization and its data). Organizations only ever see and assign `org` roles.
+    // an organization hands out), `project` (Admin, Editor, Viewer, and a project's
+    // own custom roles: what someone may do inside a project) or `platform`
+    // (super_admin: access to every organization and its data).
     scope: varchar("scope", { length: 16 }).default("org").notNull(),
     createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
-    uniqueIndex("roles_org_key_idx").on(table.orgId, table.key),
+    // A name is unique among an org's own roles, and among one project's roles.
+    uniqueIndex("roles_org_key_idx").on(table.orgId, table.key).where(sql`${table.projectId} IS NULL`),
+    uniqueIndex("roles_project_key_idx").on(table.projectId, table.key).where(sql`${table.projectId} IS NOT NULL`),
     // Postgres treats NULLs as distinct, so built-in keys need their own index.
     uniqueIndex("roles_builtin_key_idx").on(table.key).where(sql`${table.orgId} IS NULL`),
   ]
@@ -543,47 +547,6 @@ export const objects = pgTable(
   ]
 );
 
-/**
- * Reusable action sets for one object. System roles are shared by every org;
- * custom roles belong to one org. A null object type means the role works on
- * every supported object type.
- */
-export const objectRoles = pgTable(
-  "object_roles",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    orgId: uuid("org_id").references(() => organizations.id, { onDelete: "cascade" }),
-    key: varchar("key", { length: 64 }).notNull(),
-    name: varchar("name", { length: 255 }).notNull(),
-    description: text("description"),
-    objectType: varchar("object_type", { length: 32 }),
-    isSystem: boolean("is_system").default(false).notNull(),
-    createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-  },
-  (table) => [
-    uniqueIndex("object_roles_org_key_idx").on(table.orgId, table.key),
-    uniqueIndex("object_roles_builtin_key_idx").on(table.key).where(sql`${table.orgId} IS NULL`),
-    check(
-      "object_roles_scope_chk",
-      sql`(${table.isSystem} AND ${table.orgId} IS NULL) OR (NOT ${table.isSystem} AND ${table.orgId} IS NOT NULL)`
-    ),
-  ]
-);
-
-/** Allowed actions in an object role; the API validates action applicability. */
-export const objectRoleActions = pgTable(
-  "object_role_actions",
-  {
-    roleId: uuid("role_id")
-      .notNull()
-      .references(() => objectRoles.id, { onDelete: "cascade" }),
-    action: varchar("action", { length: 32 }).notNull(),
-  },
-  (table) => [primaryKey({ columns: [table.roleId, table.action] })]
-);
-
 export const objectGrants = pgTable(
   "object_grants",
   {
@@ -594,16 +557,14 @@ export const objectGrants = pgTable(
     // user | role | project | org — whose grant this is.
     principalType: varchar("principal_type", { length: 16 }).notNull(),
     principalId: uuid("principal_id").notNull(),
-    // The sharing role given (Viewer, Editor, Manager or the org's own): its
-    // actions are what this grant allows. Owner is objects.owner_id, never a grant.
-    objectRoleId: uuid("object_role_id").notNull().references(() => objectRoles.id, { onDelete: "restrict" }),
+    // The actions this share allows (view, edit, delete, share, disable).
+    actions: text("actions").array().default(sql`'{}'::text[]`).notNull(),
     grantedBy: uuid("granted_by").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex("object_grants_principal_idx").on(table.objectId, table.principalType, table.principalId),
     index("object_grants_lookup_idx").on(table.principalType, table.principalId),
-    index("object_grants_role_idx").on(table.objectRoleId),
   ]
 );
 
@@ -646,12 +607,42 @@ export const projectMembers = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
+    // Their role in this project: a built-in project role or one of this project's
+    // own. Null: no access to it (only apps shared with them).
+    roleId: uuid("role_id").references(() => roles.id, { onDelete: "set null" }),
     addedBy: uuid("added_by").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     primaryKey({ columns: [table.projectId, table.userId] }),
     index("project_members_user_idx").on(table.userId),
+  ]
+);
+
+// ─── A user's access configuration in one project ────────
+//
+// Which rows and fields one user may see in one project. The only place an
+// access configuration is set (users.config, the old global one, is no longer
+// read). In a project: an SDK token's `access` claim when it carries one, else
+// this row; no row: no restriction there. Read by the relay when a browser
+// connects (websocket auth/session.ts).
+export const userProjectAccessConfigs = pgTable(
+  "user_project_access_configs",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    // Normalised by lib/sdk-access.ts. The API removes the row rather than store null.
+    config: jsonb("config"),
+    updatedBy: uuid("updated_by").references(() => users.id, { onDelete: "set null" }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.projectId] }),
+    index("user_project_access_configs_project_idx").on(table.projectId),
   ]
 );
 
@@ -792,7 +783,8 @@ export const analyticsStatusEnum = pgEnum("analytics_status", [
 export const accessSourceEnum = pgEnum("access_source", [
   // The customer's own backend signed the access into the token.
   "token",
-  // Nothing in the token, so the platform's `users.config` applied.
+  // Nothing in the token, so the platform's stored configuration applied: the
+  // user's one for that project (before 29 Nov 2026: their global users.config).
   "stored",
   // Neither — the user was unrestricted.
   "none",

@@ -7,6 +7,7 @@ import type { Env, AppVariables } from "../types";
 import { getOrgSecret, isSecretBoundToUser, secretKeyFor } from "../lib/org-secrets";
 import { FIXED, hasFixedPower, orgRoleOf, permissionsOf, type FixedPower, type Permission } from "../lib/permissions";
 import { withDbRetry } from "../lib/db-retry";
+import { callerOf, loadProjectPermissions } from "../lib/objects";
 import { logRefusal } from "../lib/access-log";
 
 type AuthContext = Context<{ Bindings: Env; Variables: AppVariables }>;
@@ -328,9 +329,52 @@ export function hasFixed(c: { get: (k: "orgRole") => string }, power: FixedPower
   return hasFixedPower(c.get("orgRole"), power);
 }
 
-/** Whether the caller holds a permission. For checks inside a route. */
+/** Whether the caller holds an org permission. For checks inside a route. */
 export function hasPermission(c: { get: (k: "permissions") => readonly string[] }, permission: Permission): boolean {
   return (c.get("permissions") ?? []).includes(permission);
+}
+
+/**
+ * The caller's permissions inside one project: what their role there allows
+ * (lib/project-roles.ts). Looked up once per request for each project.
+ */
+export async function projectPermissions(c: AuthContext, projectId: string): Promise<readonly string[]> {
+  const caller = callerOf(c);
+  await loadProjectPermissions(c.get("db"), caller, [projectId]);
+  return caller.projectPermissions?.get(projectId) ?? [];
+}
+
+/** Whether the caller holds a permission in one project. For checks inside a route. */
+export async function hasProjectPermission(c: AuthContext, projectId: string, permission: Permission): Promise<boolean> {
+  return (await projectPermissions(c, projectId)).includes(permission);
+}
+
+/**
+ * Requires every listed permission in the project named by the route's
+ * `:projectId`. Like requirePermission, a change from an SDK session is refused.
+ */
+export function requireProjectPermission(...needed: Permission[]) {
+  return createMiddleware<{ Bindings: Env; Variables: AppVariables }>(async (c, next) => {
+    const projectId = c.req.param("projectId");
+    const held = projectId ? await projectPermissions(c, projectId) : [];
+    const missing = needed.filter((p) => !held.includes(p));
+    if (missing.length) {
+      await logRefusal(c, `requires ${missing.join(", ")} in this project`);
+      return c.json({ error: `Forbidden: requires ${missing.join(", ")} in this project` }, 403);
+    }
+    if (isSdkWrite(c)) {
+      return c.json({ error: "Not available to SDK sessions" }, 403);
+    }
+    await next();
+  });
+}
+
+/** requireReadWrite for a project's own permissions (e.g. `graph.view` / `graph.edit`). */
+export function requireProjectReadWrite(read: Permission, write: Permission) {
+  return createMiddleware<{ Bindings: Env; Variables: AppVariables }>(async (c, next) => {
+    const isRead = c.req.method === "GET" || c.req.method === "HEAD";
+    return requireProjectPermission(isRead ? read : write)(c, next);
+  });
 }
 
 /**

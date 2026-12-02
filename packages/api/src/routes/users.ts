@@ -1,10 +1,11 @@
 import { Hono } from "hono";
-import { eq, and, sql, desc, inArray } from "drizzle-orm";
-import { accessConfigs, users, apps, roles, objects, objectGrants, projects, projectMembers, userPermissionLimits } from "../db/schema";
+import { eq, and, sql, desc, inArray, isNull } from "drizzle-orm";
+import { accessConfigs, users, apps, roles, objects, objectGrants, projects, projectMembers, userPermissionLimits, userProjectAccessConfigs } from "../db/schema";
 import { PROJECT_SCOPES, allowedProjects, projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
+import { findProjectRole, permissionsOfRole, projectRoleError, projectRoleRule, projectRoleRuleOf, type ProjectRoleRule } from "../lib/project-roles";
 import { actorOf, logAccess } from "../lib/access-log";
-import { legacyPermission, sharingRolesById } from "../lib/objects";
-import { levelForActions } from "../lib/object-policy";
+import { legacyPermission } from "../lib/objects";
+import { isObjectAction, levelForActions } from "../lib/object-policy";
 import type { Database } from "../db";
 import { validatePassword } from "../lib/password-policy";
 import { orgRequiresSso } from "../lib/sso-required";
@@ -17,7 +18,7 @@ import {
   activeOwnersExcept,
   limitsOf,
   mayGrantRole,
-  missingDependency,
+  missingRequirements,
   orgRoleOf,
   recordRoleChange,
   resolveRole,
@@ -26,14 +27,14 @@ import {
   type ResolvedRole,
 } from "../lib/permissions";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, requirePermission, orgScopeGuard, hasFixed, hasPermission } from "../middleware/auth";
+import { authMiddleware, requirePermission, orgScopeGuard, hasFixed, hasPermission, projectPermissions } from "../middleware/auth";
 
 const usersRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 /** A user of this org with their organization role, or undefined. */
 async function loadMember(db: Database, orgId: string, userId: string) {
   const [row] = await db
-    .select({ id: users.id, role: users.role, roleKey: roles.key, isActive: users.isActive, config: users.config })
+    .select({ id: users.id, role: users.role, roleKey: roles.key, isActive: users.isActive })
     .from(users)
     .leftJoin(roles, eq(roles.id, users.roleId))
     .where(and(eq(users.id, userId), eq(users.orgId, orgId)))
@@ -66,17 +67,54 @@ const OWNERS_ARE_SUPER_ADMINS = "Only the SuperAtom super admin can make, change
  *
  * Returns the error to send, or null once applied.
  */
+/**
+ * The role to save in each of `projectIds` (lib/project-roles.ts projectRoleError rules):
+ * none for an Owner/Admin or someone who can't sign in, else the one given in
+ * `given` ({ projectId: roleId }), which is required, must be the project's, and held by the giver.
+ */
+async function checkedProjectRoles(
+  c: any,
+  db: Database,
+  orgId: string,
+  rule: ProjectRoleRule,
+  projectIds: string[],
+  given: unknown
+): Promise<{ ok: true; roles: Map<string, string | null> } | { ok: false; error: string }> {
+  if (given !== undefined && (typeof given !== "object" || given === null || Array.isArray(given) || Object.values(given).some((v) => typeof v !== "string"))) {
+    return { ok: false, error: "projectRoles must map each project id to a role id" };
+  }
+  const asked = (given ?? {}) as Record<string, string>;
+  const out = new Map<string, string | null>();
+  for (const projectId of projectIds) {
+    const value = asked[projectId];
+    const error = projectRoleError(rule, value);
+    if (error) return { ok: false, error: rule === "any" ? "Choose their role in every project they're in (projectRoles)" : error };
+    if (rule !== "any") {
+      out.set(projectId, null);
+    } else {
+      const role = await findProjectRole(db, orgId, projectId, value);
+      if (!role) return { ok: false, error: "A role given isn't one of that project's roles" };
+      if (!mayGrantRole(await projectPermissions(c, projectId), { permissions: permissionsOfRole(role) })) {
+        return { ok: false, error: "You can only give a project role whose permissions you hold in that project" };
+      }
+      out.set(projectId, role.id);
+    }
+  }
+  return { ok: true, roles: out };
+}
+
 async function applyProjectScope(
   c: any,
   db: Database,
   orgId: string,
-  target: { id: string; orgRole: string },
+  target: { id: string; orgRole: string; rule: ProjectRoleRule },
   scope: unknown,
   projectIds: unknown,
+  /** { projectId: roleId }: required for each project they're added to; changes the role in others listed. */
+  projectRoles: unknown,
   /** Only check, write nothing: so a create can be refused before the user exists. */
   checkOnly = false
 ): Promise<{ error: string; status: 400 | 403 } | null> {
-  if (scope === undefined && projectIds === undefined) return null;
   if (scope !== undefined && !(PROJECT_SCOPES as readonly unknown[]).includes(scope)) {
     return { error: "projectScope must be all or selected", status: 400 };
   }
@@ -103,6 +141,25 @@ async function applyProjectScope(
     if (scope === "all") return { error: "You can only give projects you can reach yourself", status: 403 };
     if (ids?.some((p) => !callerReach.has(p))) return { error: "You can only give projects you can reach yourself", status: 403 };
   }
+
+  // Everyone in a project has a role: one for each project added, and any changed.
+  const rows = target.id
+    ? await db.select({ projectId: projectMembers.projectId, roleId: projectMembers.roleId }).from(projectMembers).where(eq(projectMembers.userId, target.id))
+    : [];
+  const current = rows.map((r) => r.projectId);
+  const added = (ids ?? []).filter((p) => !current.includes(p));
+  const asked = projectRoles && typeof projectRoles === "object" ? Object.keys(projectRoles) : [];
+  const staying = rows.filter((r) => !ids || ids.includes(r.projectId));
+  if (callerReach && staying.some((r) => asked.includes(r.projectId) && !callerReach.has(r.projectId))) {
+    return { error: "You can only give projects you can reach yourself", status: 403 };
+  }
+  // Also those left without a role they need. An old role on someone who can't sign in is ignored, so left.
+  const invalid = (r: { roleId: string | null }) => target.rule === "any" && !r.roleId;
+  const kept = staying
+    .filter((r) => asked.includes(r.projectId) || (invalid(r) && (!callerReach || callerReach.has(r.projectId))))
+    .map((r) => r.projectId);
+  const roles = await checkedProjectRoles(c, db, orgId, target.rule, [...added, ...kept], projectRoles);
+  if (!roles.ok) return { error: roles.error, status: 400 };
   if (checkOnly) return null;
 
   const before = await scopeOf(db, target.id);
@@ -110,16 +167,24 @@ async function applyProjectScope(
     await db.update(users).set({ projectScope: scope as string, updatedAt: new Date() }).where(eq(users.id, target.id));
   }
   if (ids !== undefined) {
-    const current = (await db.select({ projectId: projectMembers.projectId }).from(projectMembers).where(eq(projectMembers.userId, target.id))).map((r) => r.projectId);
     // A limited caller can only change memberships in projects they reach.
     const removable = current.filter((p) => !ids!.includes(p) && (!callerReach || callerReach.has(p)));
     if (removable.length) {
       await db.delete(projectMembers).where(and(eq(projectMembers.userId, target.id), inArray(projectMembers.projectId, removable)));
     }
-    const added = ids.filter((p) => !current.includes(p));
     if (added.length) {
-      await db.insert(projectMembers).values(added.map((projectId) => ({ projectId, userId: target.id, addedBy: c.get("userId") }))).onConflictDoNothing();
+      await db.insert(projectMembers)
+        .values(added.map((projectId) => ({ projectId, userId: target.id, roleId: roles.roles.get(projectId) ?? null, addedBy: c.get("userId") })))
+        .onConflictDoNothing();
     }
+  }
+  for (const projectId of kept) {
+    const roleId = roles.roles.get(projectId) ?? null;
+    const was = rows.find((r) => r.projectId === projectId)?.roleId ?? null;
+    if (roleId === was) continue;
+    await db.update(projectMembers).set({ roleId }).where(and(eq(projectMembers.userId, target.id), eq(projectMembers.projectId, projectId)));
+    await logAccess(db, { orgId, actorId: actorOf(c), action: "project.member_role_changed", target: { type: "project", id: projectId },
+      subjectId: target.id, before: { roleId: was }, after: { roleId } });
   }
   const after = await scopeOf(db, target.id);
   if (before.projectScope !== after.projectScope || !sameIds(before.projectIds, after.projectIds)) {
@@ -137,6 +202,54 @@ async function applyProjectScope(
 }
 
 const sameIds = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+
+/**
+ * Sets someone's role in all projects (used when they're on "all projects" and a
+ * project gives them none): a built-in project role, or null. Only an org Owner
+ * or Admin may, since it reaches every project. On "all projects" it's required, except
+ * for an Owner/Admin or someone who can't sign in, who get none.
+ * `scopeAfter`: their project scope once saved. Error to send, or null once applied.
+ */
+async function applyAllProjectsRole(
+  c: any,
+  db: Database,
+  orgId: string,
+  target: { id: string; orgRole: string; rule: ProjectRoleRule },
+  asked: unknown,
+  scopeAfter: string,
+  checkOnly = false
+): Promise<{ error: string; status: 400 | 403 } | null> {
+  const value = asked;
+  const onAll = scopeAfter !== "selected";
+  if (target.rule === "runtime") {
+    const error = projectRoleError("runtime", value as string | null | undefined);
+    if (error) return { error, status: 400 };
+  } else if (target.rule === "any" && onAll) {
+    const [saved] = target.id ? await db.select({ id: users.allProjectsRoleId }).from(users).where(eq(users.id, target.id)).limit(1) : [];
+    if (!(value === undefined ? saved?.id : value)) return { error: "Choose their role in all projects", status: 400 };
+  }
+  if (value === undefined) return null;
+  if (asked !== undefined && c.get("userRole") !== "org_admin" && c.get("userRole") !== "super_admin") {
+    return { error: "Only an org Owner or Admin can set someone's role in all projects", status: 403 };
+  }
+  if (value !== null) {
+    if (typeof value !== "string" || !/^[0-9a-f-]{36}$/i.test(value)) return { error: "allProjectsRoleId must be a role id or null", status: 400 };
+    if (ADMIN_ROLES.includes(target.orgRole)) return { error: "An org Owner or Admin is already Admin in every project", status: 400 };
+    const [role] = await db.select({ id: roles.id }).from(roles)
+      .where(and(eq(roles.id, value), eq(roles.scope, "project"), eq(roles.isSystem, true), isNull(roles.orgId), isNull(roles.projectId))).limit(1);
+    if (!role) return { error: "The role in all projects must be Admin or Viewer", status: 400 };
+  }
+  if (checkOnly) return null;
+
+  const [before] = await db.select({ allProjectsRoleId: users.allProjectsRoleId }).from(users).where(eq(users.id, target.id)).limit(1);
+  if ((before?.allProjectsRoleId ?? null) === value) return null;
+  await db.update(users).set({ allProjectsRoleId: value as string | null, updatedAt: new Date() }).where(and(eq(users.id, target.id), eq(users.orgId, orgId)));
+  await logAccess(db, {
+    orgId, actorId: actorOf(c), action: "member.projects_changed", target: { type: "user", id: target.id }, subjectId: target.id,
+    before: { allProjectsRoleId: before?.allProjectsRoleId ?? null }, after: { allProjectsRoleId: value },
+  });
+  return null;
+}
 
 /**
  * Everything a member owns (apps, projects and data sources), with each one's
@@ -184,7 +297,7 @@ async function handOverOwned(
     .from(users)
     .where(and(eq(users.id, to), eq(users.orgId, orgId), eq(users.isActive, true)))
     .limit(1);
-  if (!recipient) return { error: "Their items must go to an active member of this organization", status: 400 };
+  if (!recipient) return { error: "Their items must go to an active user of this organization", status: 400 };
 
   const scope = await scopeOfUser(db, to);
   const unreachable: string[] = [];
@@ -213,13 +326,22 @@ async function handOverOwned(
 
 /** A member's project scope and the projects they belong to. */
 async function scopeOf(db: Database, userId: string) {
-  const [u] = await db.select({ projectScope: users.projectScope }).from(users).where(eq(users.id, userId)).limit(1);
-  const rows = await db.select({ projectId: projectMembers.projectId }).from(projectMembers).where(eq(projectMembers.userId, userId));
-  return { projectScope: u?.projectScope ?? "all", projectIds: rows.map((r) => r.projectId) };
+  const [u] = await db.select({ projectScope: users.projectScope, allProjectsRoleId: users.allProjectsRoleId }).from(users).where(eq(users.id, userId)).limit(1);
+  const rows = await db.select({ projectId: projectMembers.projectId, roleId: projectMembers.roleId }).from(projectMembers).where(eq(projectMembers.userId, userId));
+  return {
+    projectScope: u?.projectScope ?? "all",
+    projectIds: rows.map((r) => r.projectId),
+    // Their role in each project that gives one, and their role in all projects.
+    projectRoles: Object.fromEntries(rows.filter((r) => r.roleId).map((r) => [r.projectId, r.roleId])),
+    allProjectsRoleId: u?.allProjectsRoleId ?? null,
+  };
 }
 
+/** Why a global access configuration is refused: it is set per project now. */
+const PER_PROJECT_CONFIG = "Access configuration is set in each project: Project → Users → Access configuration";
+
 /**
- * `users.config` is data access, so it gets the same check an SDK token's
+ * An access configuration is data access, so it gets the same check an SDK token's
  * `access` claim gets at sign-in — the one validator, so the two ways of
  * stating a user's access cannot drift into accepting different shapes.
  *
@@ -257,7 +379,7 @@ function checkedLimits(value: unknown): { ok: true; limits: string[] } | { ok: f
   const limits = [...new Set(value as string[])];
   const unknown = limits.filter((p) => !(BUILT_IN_ROLES.admin as readonly string[]).includes(p));
   if (unknown.length) return { ok: false, error: `Unknown permissions in limits: ${unknown.join(", ")}` };
-  const missing = missingDependency(BUILT_IN_ROLES.admin.filter((p) => !limits.includes(p)));
+  const missing = missingRequirements(BUILT_IN_ROLES.admin.filter((p) => !limits.includes(p)));
   if (missing) return { ok: false, error: missing };
   return { ok: true, limits };
 }
@@ -281,7 +403,7 @@ async function hashPassword(password: string): Promise<string> {
 usersRouter.post("/", async (c) => {
   const db = c.get("db");
   const orgId = c.req.param("orgId")!;
-  const { email, name, password, role, config, projectScope, projectIds, limits } = await c.req.json<{
+  const { email, name, password, role, config, projectScope, projectIds, projectRoles, allProjectsRoleId, limits } = await c.req.json<{
     email: string;
     name: string;
     password?: string;
@@ -294,6 +416,10 @@ usersRouter.post("/", async (c) => {
     // to some projects themselves creates only limited users.
     projectScope?: unknown;
     projectIds?: unknown;
+    // { projectId: roleId }: their role in each project they're added to (required).
+    projectRoles?: unknown;
+    // On "all projects": their role in every project that doesn't give one.
+    allProjectsRoleId?: unknown;
     // For an Admin: permissions they do NOT get. A new Admin starts without the
     // people powers (members.*) unless the Owner sends limits without them.
     limits?: unknown;
@@ -348,7 +474,7 @@ usersRouter.post("/", async (c) => {
   }
   // A role carrying people powers is the Owner's to give.
   if (carriesPeoplePowers(resolved.permissions) && !resolved.isSystem && !hasFixed(c, "manageAdmins")) {
-    return c.json({ error: "Only the Owner can give a role that manages members" }, 403);
+    return c.json({ error: "Only the Owner can give a role that manages users" }, 403);
   }
   // No one gives a role carrying more than they hold.
   if (!mayGrantRole(c.get("permissions"), resolved)) {
@@ -357,8 +483,9 @@ usersRouter.post("/", async (c) => {
   if (orgRole === "owner" && !roleId) {
     return c.json({ error: "The Owner role is not set up yet; run the roles migration" }, 400);
   }
-  if (config !== undefined && config !== null && !hasPermission(c, "members.data_rules")) {
-    return c.json({ error: "Forbidden: requires members.data_rules" }, 403);
+  // Access configuration is set per project now (/:userId/project-access/:projectId).
+  if (config !== undefined && config !== null) {
+    return c.json({ error: PER_PROJECT_CONFIG }, 400);
   }
   // Limits are only for an Admin; a new Admin starts without the people powers.
   if (limits !== undefined && orgRole !== "admin") {
@@ -367,18 +494,18 @@ usersRouter.post("/", async (c) => {
   const startLimits = orgRole !== "admin" ? null : limits === undefined ? { ok: true as const, limits: [...PEOPLE_PERMISSIONS] } : checkedLimits(limits);
   if (startLimits && !startLimits.ok) return c.json({ error: startLimits.error }, 400);
 
-  const checked = checkedConfig(config);
-  if (!checked.ok) {
-    return c.json({ error: `config is not valid data access: ${checked.error}` }, 400);
-  }
-
   // Project scope. Someone limited to some projects creates only limited users;
   // checked now, before anyone is created, and applied once they exist.
   const creatorScope = await scopeOfRequest(c);
   const creatorLimited = !!creatorScope && !!(await allowedProjects(db, creatorScope));
   const startScope = projectScope ?? (creatorLimited ? "selected" : undefined);
-  const scopeError = await applyProjectScope(c, db, orgId, { id: "", orgRole }, startScope, projectIds, true);
+  // Everyone in a project has a role (lib/project-roles.ts projectRoleRuleOf).
+  const rule = projectRoleRuleOf(orgRole, resolved.permissions);
+  const scopeAfter = typeof startScope === "string" ? startScope : "all";
+  const scopeError = await applyProjectScope(c, db, orgId, { id: "", orgRole, rule }, startScope, projectIds, projectRoles, true);
   if (scopeError) return c.json({ error: scopeError.error }, scopeError.status);
+  const allRoleError = await applyAllProjectsRole(c, db, orgId, { id: "", orgRole, rule }, allProjectsRoleId, scopeAfter, true);
+  if (allRoleError) return c.json({ error: allRoleError.error }, allRoleError.status);
 
   // Case-insensitive email lookup within this org
   const [existing] = await db
@@ -416,7 +543,6 @@ usersRouter.post("/", async (c) => {
       passwordHash,
       role: resolved.kind,
       roleId,
-      config: checked.config,
     })
     .returning({
       id: users.id,
@@ -424,13 +550,13 @@ usersRouter.post("/", async (c) => {
       email: users.email,
       name: users.name,
       role: users.role,
-      config: users.config,
       isActive: users.isActive,
       createdAt: users.createdAt,
     });
 
   await recordRoleChange(db, { orgId, userId: user.id, changedBy: c.get("userId"), fromRole: null, toRole: orgRole });
-  await applyProjectScope(c, db, orgId, { id: user.id, orgRole }, startScope, projectIds);
+  await applyProjectScope(c, db, orgId, { id: user.id, orgRole, rule }, startScope, projectIds, projectRoles);
+  await applyAllProjectsRole(c, db, orgId, { id: user.id, orgRole, rule }, allProjectsRoleId, scopeAfter);
   if (startLimits?.ok) {
     await setLimits(db, user.id, startLimits.limits, actorOf(c));
     await logAccess(db, { orgId, actorId: actorOf(c), action: "member.limits_changed", target: { type: "user", id: user.id }, subjectId: user.id, before: null, after: { limits: startLimits.limits } });
@@ -453,11 +579,11 @@ usersRouter.get("/", async (c) => {
       name: users.name,
       role: users.role,
       roleKey: roles.key,
-      config: users.config,
       // Their role names in the customer's own system, from an SDK sign-in.
       // Read-only: the token owns them and overwrites them on every sign-in.
       externalRoles: users.externalRoles,
       projectScope: users.projectScope,
+      allProjectsRoleId: users.allProjectsRoleId,
       isActive: users.isActive,
       createdAt: users.createdAt,
     })
@@ -465,15 +591,15 @@ usersRouter.get("/", async (c) => {
     .leftJoin(roles, eq(roles.id, users.roleId))
     .where(eq(users.orgId, orgId));
 
-  // Each member's projects, in one query, for the "only these projects" ones.
+  // Each member's projects and role in each, in one query.
   const memberships = await db
-    .select({ userId: projectMembers.userId, projectId: projectMembers.projectId })
+    .select({ userId: projectMembers.userId, projectId: projectMembers.projectId, roleId: projectMembers.roleId })
     .from(projectMembers)
     .innerJoin(projects, eq(projects.id, projectMembers.projectId))
     .where(eq(projects.orgId, orgId));
 
-  // People's data rules, external roles and limits are members.view's; anyone
-  // else on the platform gets names and roles only (to pick people to share with).
+  // People's external roles and limits are members.view's; anyone else on the
+  // platform gets names and roles only (to pick people to share with).
   const seesPeople = hasPermission(c, "members.view");
   const limits = seesPeople
     ? await db
@@ -484,11 +610,12 @@ usersRouter.get("/", async (c) => {
     : [];
 
   return c.json(
-    orgUsers.map(({ roleKey, config, externalRoles, ...u }) => ({
+    orgUsers.map(({ roleKey, externalRoles, ...u }) => ({
       ...u,
-      ...(seesPeople ? { config, externalRoles, limits: limits.filter((l) => l.userId === u.id).map((l) => l.permission) } : {}),
+      ...(seesPeople ? { externalRoles, limits: limits.filter((l) => l.userId === u.id).map((l) => l.permission) } : {}),
       orgRole: orgRoleOf({ role: u.role, roleKey }),
       projectIds: memberships.filter((m) => m.userId === u.id).map((m) => m.projectId),
+      projectRoles: Object.fromEntries(memberships.filter((m) => m.userId === u.id && m.roleId).map((m) => [m.projectId, m.roleId])),
     }))
   );
 });
@@ -500,9 +627,8 @@ usersRouter.get("/", async (c) => {
 /**
  * GET /orgs/:orgId/users/:userId/access-history[?hash=a,b,c]
  *
- * Deliberately not `/access`: that reads as the user's CURRENT access, which is
- * `users.config` and a different thing. This is the record of what they have
- * had, by fingerprint.
+ * Deliberately not `/access`: their CURRENT access is each project's access
+ * configuration. This is the record of what they have had, by fingerprint.
  *
  * What this user was allowed to see, by fingerprint. The feedback screen gets a
  * hash from the answer's own conversation row — which lives in the CLIENT's
@@ -567,7 +693,6 @@ usersRouter.get("/:userId", async (c) => {
       name: users.name,
       role: users.role,
       roleKey: roles.key,
-      config: users.config,
       externalRoles: users.externalRoles,
       isActive: users.isActive,
       createdAt: users.createdAt,
@@ -584,32 +709,31 @@ usersRouter.get("/:userId", async (c) => {
     return c.json({ error: "User not found" }, 404);
   }
 
-  // The apps shared with this user directly (object_grants), with the role given.
+  // The apps shared with this user directly (object_grants), with what each share allows.
   const grants = await db
     .select({
       appId: apps.id,
       appName: apps.name,
       appType: apps.type,
-      roleId: objectGrants.objectRoleId,
+      actions: objectGrants.actions,
       createdAt: objectGrants.createdAt,
     })
     .from(objectGrants)
     .innerJoin(objects, eq(objects.id, objectGrants.objectId))
     .innerJoin(apps, sql`${apps.id}::text = ${objects.refId}`)
     .where(and(eq(objectGrants.principalType, "user"), eq(objectGrants.principalId, userId)));
-  const sharingRoles = await sharingRolesById(db, grants.map((g) => g.roleId));
-  const permissions = grants.map(({ roleId, ...g }) => {
-    const role = sharingRoles.get(roleId);
-    const level = role ? levelForActions(role.actions) : null;
-    return { ...g, role: role?.name ?? null, actions: role?.actions ?? [], level, permission: legacyPermission(level) };
+  const permissions = grants.map((g) => {
+    const actions = g.actions.filter(isObjectAction);
+    const level = levelForActions(actions);
+    return { ...g, actions, level, permission: legacyPermission(level) };
   });
 
-  // Data rules, external roles and limits are members.view's (except your own).
+  // External roles and limits are members.view's (except your own).
   const seesPeople = hasPermission(c, "members.view") || userId === c.get("userId");
-  const { roleKey, config, externalRoles, ...rest } = user;
+  const { roleKey, externalRoles, ...rest } = user;
   return c.json({
     ...rest,
-    ...(seesPeople ? { config, externalRoles, limits: await limitsOf(db, userId) } : {}),
+    ...(seesPeople ? { externalRoles, limits: await limitsOf(db, userId) } : {}),
     orgRole: orgRoleOf({ role: user.role, roleKey }),
     ...(await scopeOf(db, userId)),
     permissions,
@@ -640,6 +764,10 @@ usersRouter.put("/:userId", async (c) => {
     // all, or selected; projectIds replaces the list (lib/project-scope.ts).
     projectScope?: unknown;
     projectIds?: unknown;
+    // { projectId: roleId }: their role in projects added (required) or changed.
+    projectRoles?: unknown;
+    // On "all projects": their role in every project that doesn't give one.
+    allProjectsRoleId?: unknown;
     // Deactivating: who gets what they own (default: whoever deactivates them).
     transferTo?: unknown;
     // For an Admin, set by the Owner: exactly the permissions they do NOT get.
@@ -663,15 +791,12 @@ usersRouter.put("/:userId", async (c) => {
   if (!isSelf && need("members.edit", body.name !== undefined || body.email !== undefined || body.isActive !== undefined)) {
     return c.json({ error: "Forbidden: requires members.edit" }, 403);
   }
-  if (need("members.assign", body.role !== undefined || body.projectScope !== undefined || body.projectIds !== undefined)) {
+  if (need("members.assign", body.role !== undefined || body.projectScope !== undefined || body.projectIds !== undefined || body.allProjectsRoleId !== undefined)) {
     return c.json({ error: "Forbidden: requires members.assign" }, 403);
   }
-  if (need("members.data_rules", body.config !== undefined)) {
-    return c.json({ error: "Forbidden: requires members.data_rules" }, 403);
-  }
-  // Nobody changes their own data rules (as with role and projects).
-  if (body.config !== undefined && isSelf && actorRole !== "super_admin") {
-    return c.json({ error: "Cannot change your own data rules" }, 403);
+  // Access configuration is set per project now (/:userId/project-access/:projectId).
+  if (body.config !== undefined) {
+    return c.json({ error: PER_PROJECT_CONFIG }, 400);
   }
 
   // Resolved only after validation below; stays undefined when role is absent
@@ -710,7 +835,7 @@ usersRouter.put("/:userId", async (c) => {
       const current = await resolveRole(db, orgId, target.orgRole);
       const peoplePowers = [requested, current].some((r) => r && !r.isSystem && carriesPeoplePowers(r.permissions));
       if (peoplePowers && !hasFixed(c, "manageAdmins")) {
-        return c.json({ error: "Only the Owner can give or take away a role that manages members" }, 403);
+        return c.json({ error: "Only the Owner can give or take away a role that manages users" }, 403);
       }
       // No one hands out, or strips, more than they hold themselves.
       if (!mayGrantRole(c.get("permissions"), requested) || (current && !mayGrantRole(c.get("permissions"), current))) {
@@ -756,14 +881,22 @@ usersRouter.put("/:userId", async (c) => {
 
   // Project scope: never your own (that would let someone widen their reach),
   // and checked before anything is written.
-  const changesScope = body.projectScope !== undefined || body.projectIds !== undefined;
+  const changesScope = body.projectScope !== undefined || body.projectIds !== undefined || body.projectRoles !== undefined || body.allProjectsRoleId !== undefined;
   if (changesScope && isSelf && actorRole !== "super_admin") {
     return c.json({ error: "Cannot change your own projects" }, 403);
   }
   const roleAfter = validatedRole?.key ?? target.orgRole;
-  if (changesScope) {
-    const scopeError = await applyProjectScope(c, db, orgId, { id: userId, orgRole: roleAfter }, body.projectScope, body.projectIds, true);
+  // A new org role can change which project roles they may hold: checked too.
+  const checksProjects = changesScope || validatedRole !== undefined;
+  const ruleAfter = validatedRole ? projectRoleRuleOf(validatedRole.key, validatedRole.permissions) : await projectRoleRule(db, userId);
+  const [scopeRow] = await db.select({ projectScope: users.projectScope }).from(users).where(eq(users.id, userId)).limit(1);
+  const scopeAfter = typeof body.projectScope === "string" ? body.projectScope : (scopeRow?.projectScope ?? "all");
+  const projectTarget = { id: userId, orgRole: roleAfter, rule: ruleAfter ?? "any" };
+  if (checksProjects) {
+    const scopeError = await applyProjectScope(c, db, orgId, projectTarget, body.projectScope, body.projectIds, body.projectRoles, true);
     if (scopeError) return c.json({ error: scopeError.error }, scopeError.status);
+    const allRoleError = await applyAllProjectsRole(c, db, orgId, projectTarget, body.allProjectsRoleId, scopeAfter, true);
+    if (allRoleError) return c.json({ error: allRoleError.error }, allRoleError.status);
   }
 
   // Deactivating: what they own goes to someone else first, as on removal.
@@ -822,15 +955,6 @@ usersRouter.put("/:userId", async (c) => {
     updates.isActive = body.isActive;
   }
 
-  if (body.config !== undefined) {
-    // `null` is how an admin clears a restriction, so it stays allowed.
-    const checked = checkedConfig(body.config);
-    if (!checked.ok) {
-      return c.json({ error: `config is not valid data access: ${checked.error}` }, 400);
-    }
-    updates.config = checked.config;
-  }
-
   // Role comes from the validated variable, never straight off the body.
   if (validatedRole !== undefined) {
     updates.role = validatedRole.kind;
@@ -848,7 +972,6 @@ usersRouter.put("/:userId", async (c) => {
       email: users.email,
       name: users.name,
       role: users.role,
-      config: users.config,
       isActive: users.isActive,
       updatedAt: users.updatedAt,
     });
@@ -859,17 +982,6 @@ usersRouter.put("/:userId", async (c) => {
 
   if (validatedRole !== undefined) {
     await recordRoleChange(db, { orgId, userId, changedBy: actorId, fromRole: target.orgRole, toRole: validatedRole.key });
-  }
-  if (updates.config !== undefined && JSON.stringify(updates.config ?? null) !== JSON.stringify(target.config ?? null)) {
-    await logAccess(db, {
-      orgId,
-      actorId: actorOf(c),
-      action: "member.access_changed",
-      target: { type: "user", id: userId },
-      subjectId: userId,
-      before: { config: target.config ?? null },
-      after: { config: updates.config ?? null },
-    });
   }
   if (body.isActive !== undefined && body.isActive !== target.isActive) {
     await logAccess(db, {
@@ -882,8 +994,9 @@ usersRouter.put("/:userId", async (c) => {
       after: { isActive: body.isActive },
     });
   }
-  if (changesScope) {
-    await applyProjectScope(c, db, orgId, { id: userId, orgRole: roleAfter }, body.projectScope, body.projectIds);
+  if (checksProjects) {
+    await applyProjectScope(c, db, orgId, projectTarget, body.projectScope, body.projectIds, body.projectRoles);
+    await applyAllProjectsRole(c, db, orgId, projectTarget, body.allProjectsRoleId, scopeAfter);
   }
   if (newLimits !== undefined) {
     const before = await limitsOf(db, userId);
@@ -977,6 +1090,119 @@ usersRouter.get("/:userId/owned", requirePermission("members.view"), async (c) =
   return c.json(await ownedBy(db, userId));
 });
 
+// ─── A user's access configuration in one project ───────────
+//
+// Access configuration lives only here, per user per project (no global one,
+// no fallback). In a project the relay uses an SDK token's `access` when it
+// carries one, else this row; no row: no restriction in that project.
+
+/**
+ * GET /orgs/:orgId/users/:userId/project-access
+ * The projects where this user has their own access configuration.
+ */
+usersRouter.get("/:userId/project-access", requirePermission("members.view"), async (c) => {
+  const db = c.get("db");
+  const orgId = c.req.param("orgId")!;
+  const userId = c.req.param("userId");
+  if (!(await loadMember(db, orgId, userId))) return c.json({ error: "User not found" }, 404);
+  const rows = await db
+    .select({
+      projectId: userProjectAccessConfigs.projectId,
+      projectName: projects.name,
+      config: userProjectAccessConfigs.config,
+      updatedAt: userProjectAccessConfigs.updatedAt,
+    })
+    .from(userProjectAccessConfigs)
+    .innerJoin(projects, eq(projects.id, userProjectAccessConfigs.projectId))
+    .where(and(eq(userProjectAccessConfigs.userId, userId), eq(projects.orgId, orgId)));
+  return c.json(rows);
+});
+
+/**
+ * Whether the caller may set or remove this user's access configuration in a
+ * project (members.data_rules, never your own, an Admin's only by the Owner),
+ * and the project must be this org's. `before`: their config there now (null: none).
+ */
+async function projectAccessChange(c: any): Promise<
+  { ok: false; response: Response } | { ok: true; orgId: string; userId: string; projectId: string; before: unknown }
+> {
+  const db: Database = c.get("db");
+  const orgId = c.req.param("orgId")!;
+  const userId = c.req.param("userId");
+  const projectId = c.req.param("projectId");
+  const actorRole = c.get("userRole");
+  if (!hasPermission(c, "members.data_rules")) {
+    return { ok: false, response: c.json({ error: "Forbidden: requires members.data_rules" }, 403) };
+  }
+  const target = await loadMember(db, orgId, userId);
+  if (!target) return { ok: false, response: c.json({ error: "User not found" }, 404) };
+  const isSelf = userId === c.get("userId");
+  if (isSelf && actorRole !== "super_admin") {
+    return { ok: false, response: c.json({ error: "Cannot change your own access configuration" }, 403) };
+  }
+  if (!mayActOn(c, target, isSelf, actorRole)) {
+    return { ok: false, response: c.json({ error: "Only an Owner can change an admin" }, 403) };
+  }
+  const [project] = await db.select({ id: projects.id }).from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.orgId, orgId))).limit(1);
+  if (!project) return { ok: false, response: c.json({ error: "Project not found" }, 404) };
+  const [row] = await db.select({ config: userProjectAccessConfigs.config }).from(userProjectAccessConfigs)
+    .where(and(eq(userProjectAccessConfigs.userId, userId), eq(userProjectAccessConfigs.projectId, projectId))).limit(1);
+  return { ok: true, orgId, userId, projectId, before: row?.config ?? null };
+}
+
+/** Saves (or, for null, removes) a user's config in a project, and logs a real change. */
+async function saveProjectAccess(c: any, checked: { orgId: string; userId: string; projectId: string; before: unknown }, config: unknown) {
+  const db: Database = c.get("db");
+  const where = and(eq(userProjectAccessConfigs.userId, checked.userId), eq(userProjectAccessConfigs.projectId, checked.projectId));
+  if (config === null) {
+    await db.delete(userProjectAccessConfigs).where(where);
+  } else {
+    const values = { config, updatedBy: c.get("userId"), updatedAt: new Date() };
+    await db
+      .insert(userProjectAccessConfigs)
+      .values({ userId: checked.userId, projectId: checked.projectId, ...values })
+      .onConflictDoUpdate({ target: [userProjectAccessConfigs.userId, userProjectAccessConfigs.projectId], set: values });
+  }
+  if (JSON.stringify(checked.before) === JSON.stringify(config)) return;
+  await logAccess(db, {
+    orgId: checked.orgId,
+    actorId: actorOf(c),
+    action: "member.project_access_changed",
+    target: { type: "project", id: checked.projectId },
+    subjectId: checked.userId,
+    before: { config: checked.before },
+    after: { config },
+  });
+}
+
+/**
+ * PUT /orgs/:orgId/users/:userId/project-access/:projectId — { config }
+ * Set the user's access configuration in this project. `config: null` removes
+ * it: no restriction in this project.
+ */
+usersRouter.put("/:userId/project-access/:projectId", async (c) => {
+  const checked = await projectAccessChange(c);
+  if (!checked.ok) return checked.response;
+  const body = await c.req.json<{ config?: unknown }>().catch(() => ({}) as { config?: unknown });
+  if (body.config === undefined) return c.json({ error: "config is required (null: no restriction in this project)" }, 400);
+  const valid = checkedConfig(body.config);
+  if (!valid.ok) return c.json({ error: `The access configuration is not valid: ${valid.error}` }, 400);
+  await saveProjectAccess(c, checked, valid.config);
+  return c.json({ projectId: checked.projectId, config: valid.config });
+});
+
+/**
+ * DELETE /orgs/:orgId/users/:userId/project-access/:projectId
+ * Remove the user's access configuration in this project: no restriction there.
+ */
+usersRouter.delete("/:userId/project-access/:projectId", async (c) => {
+  const checked = await projectAccessChange(c);
+  if (!checked.ok) return checked.response;
+  await saveProjectAccess(c, checked, null);
+  return c.json({ ok: true });
+});
+
 /**
  * DELETE /orgs/:orgId/users/:userId — optional { transferTo: userId }
  * Deactivate user (sets isActive = false, revokes all app access). Everything
@@ -1020,7 +1246,7 @@ usersRouter.delete("/:userId", requirePermission("members.edit"), async (c) => {
   const revoked = await db
     .delete(objectGrants)
     .where(and(eq(objectGrants.principalType, "user"), eq(objectGrants.principalId, userId)))
-    .returning({ objectId: objectGrants.objectId, roleId: objectGrants.objectRoleId });
+    .returning({ objectId: objectGrants.objectId, actions: objectGrants.actions });
 
   await logAccess(db, {
     orgId,

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { apps, projects } from "../db/schema";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, requirePermission, hasPermission, hasFixed } from "../middleware/auth";
+import { authMiddleware, requirePermission, hasProjectPermission, hasFixed } from "../middleware/auth";
 import { appAccess, callerOf } from "../lib/objects";
 
 /**
@@ -98,7 +98,7 @@ async function denyEntityAccess(
       .from(projects)
       .where(eq(projects.id, entityId))
       .limit(1);
-    return row && row.orgId === callerOrgId && hasPermission(c, "project.edit") ? null : DENIED;
+    return row && row.orgId === callerOrgId && (await hasProjectPermission(c, entityId, "project.edit")) ? null : DENIED;
   }
 
   // app → project → org, and the caller may edit it.

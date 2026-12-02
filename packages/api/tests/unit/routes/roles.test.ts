@@ -4,15 +4,31 @@ import { RESERVED_KEYS, checkedPermissions, keyFrom } from "../../../src/routes/
 
 describe("a custom role's permissions", () => {
   it("accepts known permissions and drops repeats", () => {
-    const got = checkedPermissions(["platform.access", "analytics.view", "dashboard.create", "analytics.view"]);
+    const got = checkedPermissions(["platform.access", "analytics.view", "project.create", "analytics.view"]);
     assert.ok(got.ok);
-    assert.deepEqual(got.ok && got.permissions, ["platform.access", "analytics.view", "dashboard.create"]);
+    assert.deepEqual(got.ok && got.permissions, ["platform.access", "analytics.view", "project.create"]);
   });
 
-  it("refuses any permission without platform access, and names them", () => {
-    const got = checkedPermissions(["dashboard.view", "analytics.export"]);
+  it("keeps each level's permissions to its own kind of role", () => {
+    const orgRole = checkedPermissions(["platform.access", "dashboard.create"]);
+    assert.ok(!orgRole.ok);
+    assert.match(!orgRole.ok ? orgRole.error : "", /dashboard\.create belong in a project role/);
+    const projectRole = checkedPermissions(["project.view", "email.view"], "project");
+    assert.ok(!projectRole.ok);
+    assert.match(!projectRole.ok ? projectRole.error : "", /email\.view belong in an org role/);
+  });
+
+  it("refuses any permission without platform access, and names what is missing", () => {
+    const got = checkedPermissions(["analytics.view", "analytics.export"]);
     assert.ok(!got.ok);
-    assert.match(!got.ok ? got.error : "", /dashboard\.view, analytics\.export need platform\.access/);
+    assert.match(!got.ok ? got.error : "", /"See analytics.*" needs "Sign in to the platform"/);
+  });
+
+  it("refuses a project permission without what it requires, and accepts it with", () => {
+    const got = checkedPermissions(["dashboard.create"], "project");
+    assert.ok(!got.ok);
+    assert.match(!got.ok ? got.error : "", /"Create dashboards \(they own what they create\)" needs "Open the project"$/);
+    assert.ok(checkedPermissions(["project.view", "dashboard.create"], "project").ok);
   });
 
   it("accepts none: a role can start empty", () => {
@@ -33,10 +49,10 @@ describe("a custom role's permissions", () => {
     }
   });
 
-  it("refuses a Members action without See members, and accepts it with", () => {
+  it("refuses a user action without See users' details, and accepts it with", () => {
     const got = checkedPermissions(["platform.access", "members.edit"]);
     assert.ok(!got.ok);
-    assert.match(!got.ok ? got.error : "", /members\.edit need members\.view/);
+    assert.match(!got.ok ? got.error : "", /needs "See users' details/);
     assert.ok(checkedPermissions(["platform.access", "members.view", "members.edit"]).ok);
     assert.ok(checkedPermissions(["platform.access", "members.history"]).ok);
   });

@@ -1,20 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { appActions, legacyPermission, objectActions, parseGrantLevel, projectPowers, type Caller } from "../../../src/lib/objects";
+import { appActions, legacyPermission, mayRestrict, objectActions, projectPowers, type Caller } from "../../../src/lib/objects";
 import { BUILTIN_ACTIONS, OBJECT_ACTIONS, type ObjectAction } from "../../../src/lib/object-policy";
+import { PROJECT_PERMISSIONS, requirementsOf } from "../../../src/lib/permissions";
+import { BUILT_IN_PROJECT_ROLES } from "../../../src/lib/project-roles";
 
 describe("legacy sharing compatibility", () => {
-  it("accepts the old grant names without changing their meaning", () => {
-    assert.equal(parseGrantLevel("comment"), "view");
-    assert.equal(parseGrantLevel("admin"), "manage");
-    assert.equal(parseGrantLevel("edit"), "edit");
-    assert.equal(parseGrantLevel("owner"), null);
-  });
-
-  it("refuses anything that is not a role, owner included (owners are handed over, never granted)", () => {
-    for (const v of ["owner", "Owner", "read", "", null, undefined, 3]) assert.equal(parseGrantLevel(v), null);
-  });
-
   it("returns the old permission names for built-in levels", () => {
     assert.equal(legacyPermission("view"), "view");
     assert.equal(legacyPermission("edit"), "edit");
@@ -44,21 +35,30 @@ const on = (
     caller,
     app({ isDefault: opts.isDefault ?? false, type: opts.type ?? "dashboard" }),
     opts.appOrg ?? ORG,
-    object({ ownerId: opts.ownerId ?? "u-someone", status: opts.status ?? "active", type: opts.type ?? "dashboard" }),
+    // `ownerId: null` means nobody owns it, so only a missing key falls back to someone else.
+    object({ ownerId: "ownerId" in opts ? (opts.ownerId ?? null) : "u-someone", status: opts.status ?? "active", type: opts.type ?? "dashboard" }),
     opts.grants ?? [],
     opts.denies ?? [],
     opts.orgDefault ?? null,
     opts.inScope ?? true
   );
 const ALL = [...OBJECT_ACTIONS];
+/** Everything but transferring ownership, which is the owner's alone. */
+const ALL_BUT_HANDOVER = OBJECT_ACTIONS.filter((a) => a !== "handover");
+/** What an Admin gets on someone else's item: everything but delete and transfer (the owner's alone). */
+const ADMIN_ON_ITEM = OBJECT_ACTIONS.filter((a) => a !== "delete" && a !== "handover");
 
 describe("appActions: who can do what on one app", () => {
-  it("gives an org Owner or Admin every action on every app in their org", () => {
-    assert.deepEqual(on(admin), ALL);
+  it("gives an org Owner or Admin everything on someone else's item but deleting and transferring it", () => {
+    assert.deepEqual(on(admin), ADMIN_ON_ITEM);
   });
 
-  it("gives the platform super admin every action, in any org", () => {
-    assert.deepEqual(on(superAdmin, { appOrg: "org-b" }), ALL);
+  it("lets an org Owner or Admin delete an item nobody owns any more", () => {
+    assert.deepEqual(on(admin, { ownerId: null }), ALL);
+  });
+
+  it("gives the platform super admin the same as an org Admin, in any org", () => {
+    assert.deepEqual(on(superAdmin, { appOrg: "org-b" }), ADMIN_ON_ITEM);
   });
 
   it("gives nothing on another organization's app, whatever is granted", () => {
@@ -74,7 +74,7 @@ describe("appActions: who can do what on one app", () => {
 
   it("limits a scoped Admin too: outside their projects they have nothing", () => {
     assert.deepEqual(on(admin, { inScope: false }), []);
-    assert.deepEqual(on(admin, { inScope: true }), ALL);
+    assert.deepEqual(on(admin, { inScope: true }), ADMIN_ON_ITEM);
   });
 
   it("gives a member nothing without an owner, a grant, a permission or a default", () => {
@@ -85,22 +85,22 @@ describe("appActions: who can do what on one app", () => {
     assert.deepEqual(on(member, { ownerId: "u-member" }), ALL);
   });
 
-  it("gives exactly the actions of the roles granted, added together", () => {
+  it("lets only the owner transfer it: never a grant, even one carrying hand-over", () => {
+    assert.ok(!on(member, { grants: [...OBJECT_ACTIONS] }).includes("handover"));
+    assert.ok(!on(admin, { grants: [...OBJECT_ACTIONS] }).includes("handover"));
+    assert.ok(on(admin, { ownerId: "u-admin" }).includes("handover"));
+  });
+
+  it("a share gives someone who can't sign in View, never more", () => {
     assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.view] }), ["view"]);
-    assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.view, ...BUILTIN_ACTIONS.edit] }), [...BUILTIN_ACTIONS.edit]);
+    assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.manage] }), ["view"]);
+    assert.deepEqual(on(member, { grants: ["edit"] }), []); // without View, nothing
   });
 
-  it("adds a project role and the app's own role, the higher one winning either way round", () => {
-    // Viewer on the project, Editor on this app (the caller passes both lists in).
-    assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.view, ...BUILTIN_ACTIONS.edit] }), [...BUILTIN_ACTIONS.edit]);
-    // Editor on the project, Viewer on the app: still Editor; an app role never lowers it.
-    assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.edit, ...BUILTIN_ACTIONS.view] }), [...BUILTIN_ACTIONS.edit]);
-  });
-
-  it("gives exactly a custom role's actions: edit without delete", () => {
-    const actions = on(member, { grants: ["view", "edit"] });
-    assert.deepEqual(actions, ["view", "edit"]);
-    assert.equal(actions.includes("delete"), false);
+  it("a share gives someone who signs in what the owner ticked, whatever their role, but never delete", () => {
+    const signsIn = withPermissions(["platform.access"]);
+    assert.deepEqual(on(signsIn, { grants: [...BUILTIN_ACTIONS.view] }), ["view"]);
+    assert.deepEqual(on(signsIn, { grants: [...BUILTIN_ACTIONS.manage] }), ["view", "create", "edit", "share", "disable"]);
   });
 
   it("gives view on an app open to everyone, and on the org's landing app", () => {
@@ -108,8 +108,8 @@ describe("appActions: who can do what on one app", () => {
     assert.deepEqual(on(member, { orgDefault: "app-1" }), ["view"]);
   });
 
-  it("lets a grant raise an app that is open to everyone above view", () => {
-    assert.deepEqual(on(member, { isDefault: true, grants: [...BUILTIN_ACTIONS.manage] }), [...BUILTIN_ACTIONS.manage]);
+  it("a share can't raise an app open to everyone above what the role gives", () => {
+    assert.deepEqual(on(member, { isDefault: true, grants: [...BUILTIN_ACTIONS.manage] }), ["view"]);
   });
 
   it("hides a disabled app from anyone who cannot share or disable it", () => {
@@ -117,49 +117,90 @@ describe("appActions: who can do what on one app", () => {
     assert.deepEqual(on(member, { status: "disabled", isDefault: true }), []);
   });
 
-  it("keeps a disabled app for its managers, its owner and admins", () => {
-    assert.deepEqual(on(member, { status: "disabled", grants: [...BUILTIN_ACTIONS.manage] }), [...BUILTIN_ACTIONS.manage]);
+  it("keeps a disabled app for those shared share or disable, its owner and admins", () => {
+    assert.deepEqual(on(withPermissions(["platform.access"]), { status: "disabled", grants: ["view", "share"] }), ["view", "share"]);
+    assert.deepEqual(on(member, { status: "disabled", grants: [...BUILTIN_ACTIONS.manage] }), []); // can't sign in: View only, so not a manager
     assert.deepEqual(on(member, { status: "disabled", ownerId: "u-member" }), ALL);
-    assert.deepEqual(on(admin, { status: "disabled" }), ALL);
+    assert.deepEqual(on(admin, { status: "disabled" }), ADMIN_ON_ITEM);
   });
 });
 
-describe("appActions: the org role's permissions", () => {
-  it("gives exactly the actions the role's permissions name, on every app of that kind", () => {
-    assert.deepEqual(on(withPermissions(["dashboard.view"])), ["view"]);
-    assert.deepEqual(on(withPermissions(["dashboard.view", "dashboard.edit"])), ["view", "edit"]);
+describe("appActions: the caller's role in the app's project", () => {
+  const inProject = (permissions: readonly string[]): Caller => ({ ...member, projectPermissions: new Map([["p-1", permissions]]) });
+  const onInProject = (caller: Caller) =>
+    appActions(caller, { ...app(), projectId: "p-1" } as Parameters<typeof appActions>[1], ORG, object(), [], [], null, true);
+
+  it("lets the project's Admin manage its items: all but delete and hand over (the owner's)", () => {
+    assert.deepEqual(onInProject(inProject(PROJECT_PERMISSIONS)), ADMIN_ON_ITEM);
   });
 
-  it("maps each kind of app to its own permissions, chat agents to agent.*", () => {
-    assert.deepEqual(on(withPermissions(["agent.view"]), { type: "chat_agent" }), ["view"]);
-    assert.deepEqual(on(withPermissions(["dashboard.view"]), { type: "report" }), []);
+  it("gives a Viewer nothing on someone else's item until it's shared with them", () => {
+    assert.deepEqual(onInProject(inProject(BUILT_IN_PROJECT_ROLES.project_viewer)), []);
   });
 
-  it("gives nothing without view: edit alone does not open an app", () => {
-    assert.deepEqual(on(withPermissions(["dashboard.edit", "dashboard.delete"])), []);
+  it("a custom role with every dashboard permission still gives nothing on someone else's dashboard (ownership first)", () => {
+    const manager = ["project.view", "dashboard.view", "dashboard.edit", "dashboard.share", "dashboard.disable"];
+    assert.deepEqual(onInProject(inProject(manager)), []);
+  });
+});
+
+describe("share and disable in the catalogue", () => {
+  it("only data sources keep Share as a permission (needing View); owned kinds have only Create", () => {
+    assert.ok(PROJECT_PERMISSIONS.includes("source.share" as never));
+    assert.ok(requirementsOf("source.share").includes("source.view"));
+    assert.ok(BUILT_IN_PROJECT_ROLES.project_admin.includes("source.share" as never));
+    assert.ok(!BUILT_IN_PROJECT_ROLES.project_viewer.includes("source.share" as never));
+    for (const p of ["dashboard.share", "dashboard.disable", "report.share", "agent.disable", "app.share"]) assert.ok(!PROJECT_PERMISSIONS.includes(p as never), p);
+  });
+});
+
+describe("mayRestrict: who takes actions away on an item (and gives them back)", () => {
+  const who = (over: Partial<Parameters<typeof mayRestrict>[0]> = {}) => mayRestrict({ isItemOwner: false, userRole: "member", projectPermissions: [], ...over });
+
+  it("its owner, an org Owner or Admin, the platform super admin", () => {
+    assert.ok(who({ isItemOwner: true }));
+    assert.ok(who({ userRole: "org_admin" }));
+    assert.ok(who({ userRole: "super_admin" }));
   });
 
-  it("never gives share, disable or handover: those come only from a share or ownership", () => {
-    const actions = on(withPermissions(["dashboard.view", "dashboard.create", "dashboard.edit", "dashboard.delete"]));
-    for (const a of ["share", "disable", "handover"] as const) assert.equal(actions.includes(a), false, a);
+  it("the project's Admins (every project permission there)", () => {
+    assert.ok(who({ projectPermissions: BUILT_IN_PROJECT_ROLES.project_admin }));
   });
 
-  it("adds the role's permissions to a share", () => {
-    assert.deepEqual(on(withPermissions(["dashboard.view", "dashboard.delete"]), { grants: ["view", "edit"] }), ["view", "edit", "delete"]);
+  it("not a Viewer, or a custom role short of Admin, even one that can share", () => {
+    assert.ok(!who());
+    assert.ok(!who({ projectPermissions: BUILT_IN_PROJECT_ROLES.project_viewer }));
+    assert.ok(!who({ projectPermissions: ["project.view", "dashboard.view", "dashboard.share"] }));
+  });
+});
+
+describe("appActions: role permissions don't open someone else's item", () => {
+  it("dashboard or chat agent permissions give nothing on an item someone else owns", () => {
+    assert.deepEqual(on(withPermissions(["dashboard.view", "dashboard.edit"])), []);
+    assert.deepEqual(on(withPermissions(["agent.view"]), { type: "chat_agent" }), []);
+  });
+
+  it("only a share opens it: the role's permissions add nothing to what was shared", () => {
+    assert.deepEqual(on(withPermissions(["platform.access", "dashboard.view", "dashboard.delete"]), { grants: ["view", "edit"] }), ["view", "edit"]);
+  });
+
+  it("a share can never give delete or hand over", () => {
+    const actions = on(withPermissions(["platform.access"]), { grants: [...OBJECT_ACTIONS] });
+    for (const a of ["delete", "handover"] as const) assert.equal(actions.includes(a), false, a);
   });
 });
 
 describe("appActions: deny rules", () => {
   it("a deny beats a share", () => {
-    assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.edit], denies: ["delete"] }), ["view", "create", "edit"]);
+    assert.deepEqual(on(member, { grants: [...BUILTIN_ACTIONS.view], denies: ["view"] }), []);
   });
 
-  it("a deny beats the role's permissions", () => {
-    assert.deepEqual(on(withPermissions(["dashboard.view", "dashboard.edit"]), { denies: ["edit"] }), ["view"]);
+  it("a deny beats a share's other actions", () => {
+    assert.deepEqual(on(withPermissions(["platform.access"]), { grants: ["view", "edit"], denies: ["edit"] }), ["view"]);
   });
 
   it("a deny beats an Admin", () => {
-    assert.equal(on(admin, { denies: ["delete"] }).includes("delete"), false);
+    assert.equal(on(admin, { denies: ["edit"] }).includes("edit"), false);
   });
 
   it("no deny touches its own owner", () => {
@@ -183,10 +224,16 @@ const source = (over: Partial<{ ownerId: string | null; status: string }> = {}) 
   ({ ownerId: null, status: "active", orgId: ORG, type: "source", ...over }) as Parameters<typeof objectActions>[1];
 
 describe("objectActions: projects and data sources", () => {
-  it("gives an Admin, the super admin and the owner everything", () => {
-    assert.deepEqual(objectActions(admin, project(), [], [], true), ALL);
-    assert.deepEqual(objectActions(superAdmin, project({ orgId: "org-b" }), [], [], true), ALL);
+  it("gives the owner everything; an Admin and the super admin everything but transferring it", () => {
     assert.deepEqual(objectActions(member, project({ ownerId: "u-member" }), [], [], true), ALL);
+    assert.deepEqual(objectActions(admin, project(), [], [], true), ALL_BUT_HANDOVER);
+    assert.deepEqual(objectActions(superAdmin, project({ orgId: "org-b" }), [], [], true), ALL_BUT_HANDOVER);
+  });
+
+  it("lets an Admin give a first owner to a data source nobody owns yet (made in the engine)", () => {
+    assert.ok(objectActions(admin, source(), [], [], true).includes("handover"));
+    assert.ok(!objectActions(admin, source({ ownerId: "u-someone" }), [], [], true).includes("handover"));
+    assert.ok(!objectActions(member, source(), [...OBJECT_ACTIONS], [], true).includes("handover"));
   });
 
   it("gives nothing outside the org or the caller's project scope", () => {
@@ -194,9 +241,9 @@ describe("objectActions: projects and data sources", () => {
     assert.deepEqual(objectActions(admin, project(), [], [], false), []);
   });
 
-  it("gives exactly the granted role on a project", () => {
-    assert.deepEqual(objectActions(member, project(), [...BUILTIN_ACTIONS.view], [], true), ["view"]);
-    assert.deepEqual(objectActions(member, project(), [...BUILTIN_ACTIONS.manage], [], true), [...BUILTIN_ACTIONS.manage]);
+  it("a share on a project gives at most View to someone who can't sign in, nothing beyond the role to others", () => {
+    assert.deepEqual(objectActions(member, project(), [...BUILTIN_ACTIONS.manage], [], true), ["view"]);
+    assert.deepEqual(objectActions(withPermissions(["platform.access", "project.view"]), project(), [...BUILTIN_ACTIONS.manage], [], true), ["view"]);
   });
 
   it("project.create does not let someone create things inside an existing project", () => {
@@ -219,7 +266,7 @@ describe("objectActions: projects and data sources", () => {
 
   it("hides a disabled source from those who cannot share or disable it", () => {
     assert.deepEqual(objectActions(member, source({ status: "disabled" }), [...BUILTIN_ACTIONS.edit], [], true), []);
-    assert.deepEqual(objectActions(member, source({ status: "disabled" }), [...BUILTIN_ACTIONS.manage], [], true), [...BUILTIN_ACTIONS.manage]);
+    assert.deepEqual(objectActions(withPermissions(["platform.access", "source.view", "source.share"]), source({ status: "disabled" }), [], [], true), ["view", "share"]);
   });
 });
 

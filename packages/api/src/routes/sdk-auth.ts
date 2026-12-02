@@ -211,8 +211,8 @@ sdkAuth.post("/exchange", async (c) => {
   //
   // It then rides in the access token and is never written to the user, so the
   // customer's latest word wins on every sign-in and nothing here goes stale.
-  // `users.config` is the platform's own column: set by an admin, and used only
-  // when a token carries no access at all.
+  // When a token carries no access, the relay uses the user's access
+  // configuration for the project they connect to (user_project_access_configs).
   let accessConfig: unknown = null;
   if (payload.access !== undefined && payload.access !== null) {
     if (!sendsFilters(payload.access)) {
@@ -309,8 +309,7 @@ sdkAuth.post("/exchange", async (c) => {
       [user] = await db
         .insert(users)
         // No `config`: what the customer sends rides in the token and is never
-        // written down. `users.config` belongs to the platform alone, so an
-        // admin's edit there is the only thing that can end up in this column.
+        // written down. An admin's per-project configuration is the platform's own.
         .values({ orgId, email, name, ssoSubject: sub, externalRoles: roles, role: "member", isActive: true })
         .returning();
     } catch {
@@ -355,7 +354,7 @@ sdkAuth.post("/exchange", async (c) => {
   //
   // The access travels in the token, so THIS sign-in uses what the customer just
   // sent, not what is stored. When they send none, the claim is absent and the
-  // relay falls back to `users.config` — the platform's copy.
+  // relay uses the user's configuration for that project, if an admin set one.
   let accessToken: string;
   try {
     accessToken = await mintAccessToken(user, c.env.JWT_SECRETS, undefined, "sdk", accessConfig);

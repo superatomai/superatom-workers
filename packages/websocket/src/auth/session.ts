@@ -33,7 +33,7 @@ export interface VerifiedSession {
 	orgId: string | null;
 	role: UserRole;
 	/**
-	 * The user's data-access config, verbatim from the users table.
+	 * The user's data-access config in this project (see sessionAccess).
 	 *
 	 * Resolved HERE for the same reason role is: the data plane needs to know
 	 * what a caller may see, and the only trustworthy answer comes from the
@@ -49,6 +49,24 @@ export interface VerifiedSession {
 	 * and "the customer sent nothing this time" are different answers.
 	 */
 	configSource: 'token' | 'stored' | 'none';
+}
+
+/**
+ * The data access a session gets in the project it connects to. One rule, no
+ * fallback chain:
+ *   - the token's `access` (an SDK sign-in: what the customer's backend sent
+ *     this time) when it carries one;
+ *   - else the user's access configuration for THIS project, set by an admin;
+ *   - else no restriction.
+ * The old global `users.config` is not read: access configuration is per project.
+ */
+export function sessionAccess(
+	tokenConfig: unknown,
+	projectConfig: unknown
+): Pick<VerifiedSession, 'config' | 'configSource'> {
+	if (tokenConfig != null) return { config: tokenConfig, configSource: 'token' };
+	if (projectConfig != null) return { config: projectConfig, configSource: 'stored' };
+	return { config: null, configSource: 'none' };
 }
 
 export type SessionResult =
@@ -124,8 +142,8 @@ export async function verifyBrowserSession(
 	/**
 	 * The caller's data access, when the token states it (SDK sign-ins do —
 	 * sa-api puts the customer's `access` claim here after checking it). Used in
-	 * place of the stored `users.config` below, so the customer's latest word
-	 * wins over whatever we last wrote down.
+	 * place of the stored per-project configuration below, so the customer's
+	 * latest word wins over whatever we last wrote down.
 	 *
 	 * Safe to trust for the same reason `userId` is: it comes out of a token we
 	 * signed, verified a line above. Nothing the browser sends beside the token
@@ -171,18 +189,25 @@ export async function verifyBrowserSession(
 			role: UserRole;
 			is_active: boolean;
 			tokens_valid_after: string | null;
-			config: unknown;
+			project_config: unknown;
 			session_active: boolean;
 		}>(
 			databaseUrl,
 			// session_active: a logged-out session (its refresh family revoked) must not
 			// open a socket, while the user's other sessions still can.
-			`SELECT org_id, role, is_active, tokens_valid_after, config,
+			// project_config: their access configuration in this project, set by an
+			// admin (user_project_access_configs); null when there is none. Compared
+			// as text, so an odd projectId finds none.
+			`SELECT u.org_id, u.role, u.is_active, u.tokens_valid_after,
+			        pc.config AS project_config,
 			        ($2::uuid IS NULL OR EXISTS (
 			          SELECT 1 FROM refresh_tokens WHERE family_id = $2::uuid AND revoked_at IS NULL
 			        )) AS session_active
-			   FROM users WHERE id = $1`,
-			[userId, sessionId]
+			   FROM users u
+			   LEFT JOIN user_project_access_configs pc
+			     ON pc.user_id = u.id AND pc.project_id::text = $3
+			  WHERE u.id = $1`,
+			[userId, sessionId, projectId]
 		);
 
 		if (rows.length === 0) {
@@ -222,17 +247,11 @@ export async function verifyBrowserSession(
 			return { ok: false, status: 401, reason: 'invalid_account_state' };
 		}
 
-		// The token's access when it carries one, the stored config otherwise. A
-		// user created through the SDK is restricted by what their own backend
-		// sent this time; `users.config` is the default an admin can edit here,
-		// used when a token says nothing about access.
-		const config = tokenConfig ?? account.config ?? null;
 		session = {
 			userId,
 			orgId: account.org_id,
 			role: account.role,
-			config,
-			configSource: tokenConfig != null ? 'token' : account.config != null ? 'stored' : 'none',
+			...sessionAccess(tokenConfig, account.project_config),
 		};
 	} catch (error: any) {
 		console.error('[auth] account lookup failed:', error?.message);

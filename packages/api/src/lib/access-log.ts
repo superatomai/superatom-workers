@@ -4,12 +4,13 @@
  *
  * Actions, as thing.verb:
  *   member.added, member.removed, member.reactivated, member.role_changed,
- *   member.projects_changed, member.access_changed (data access rules),
+ *   member.projects_changed, member.access_changed (older entries only: the old global config),
+ *   member.project_access_changed (their access configuration in one project),
  *   member.password_reset, member.limits_changed (what one Admin may not do),
  *   role.created, role.edited, role.deleted,
  *   grant.added, grant.changed, grant.removed,
  *   object.handed_over, object.status_changed,
- *   project.member_added, project.member_removed
+ *   project.member_added, project.member_removed, project.member_role_changed
  */
 import { accessLog } from "../db/schema";
 import type { Database } from "../db";
@@ -21,6 +22,7 @@ export type AccessAction =
   | "member.role_changed"
   | "member.projects_changed"
   | "member.access_changed"
+  | "member.project_access_changed"
   | "member.password_reset"
   | "member.limits_changed"
   | "role.created"
@@ -33,8 +35,10 @@ export type AccessAction =
   | "denial.removed"
   | "object.handed_over"
   | "object.status_changed"
+  | "object.removed"
   | "project.member_added"
   | "project.member_removed"
+  | "project.member_role_changed"
   | "access.refused";
 
 export type AccessEntry = {
