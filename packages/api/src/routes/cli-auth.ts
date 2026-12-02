@@ -17,7 +17,7 @@
  * or from the SDK exchange, so a key cannot make more keys. A key survives a browser sign-out (that is the point of a
  * key); revoke it with `sa keys revoke`, or here.
  *
- * Design: AUTH for the CLI, docs in the engine repo (backend/docs/CLI-SA-DESIGN.md).
+ * Design and decisions: the sa-cli repository, docs/DESIGN.md.
  */
 
 import { Hono } from "hono";
