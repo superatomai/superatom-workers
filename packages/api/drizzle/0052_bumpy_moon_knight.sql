@@ -1,0 +1,1 @@
+ALTER TYPE "public"."analytics_type" ADD VALUE IF NOT EXISTS 'workflow';

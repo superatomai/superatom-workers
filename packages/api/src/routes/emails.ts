@@ -3,8 +3,8 @@ import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { emailApiKeys, emailAttachments, emailBranding, emailCampaigns, emailSends, emailUnsubscribes, organizations, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
-import { authMiddleware, adminOnly, orgScopeGuard } from "../middleware/auth";
-import type { AppContext } from "../lib/project-access";
+import { authMiddleware, hasProjectPermission, requireReadWrite, orgScopeGuard } from "../middleware/auth";
+import { assertProjectAccess, type AppContext } from "../lib/project-access";
 import { checkObject, deleteObject, signObjectUrl } from "../lib/r2-objects";
 import { fromAddress, sendEmail } from "../lib/email";
 import { RESEND_KEY_FORMAT, checkResendKey, encryptKey, orgResendKey } from "../lib/email-keys";
@@ -34,7 +34,9 @@ import { matchesMagicBytes } from "./upload";
  */
 const emails = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
-emails.use("*", authMiddleware, adminOnly, orgScopeGuard);
+// email.view to read, email.send to change anything; creating an email API key
+// further needs an Owner or Admin (below).
+emails.use("*", authMiddleware, requireReadWrite("email.view", "email.send"), orgScopeGuard);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_SCHEDULE_AHEAD_MS = 365 * 24 * 60 * 60 * 1000;
@@ -57,7 +59,7 @@ const ATTACHMENT_EXTENSIONS = [
 type Body = { subject?: unknown; title?: unknown; bodyMarkdown?: unknown; bodyFormat?: unknown; audience?: unknown };
 type CampaignFields = { subject?: string; title?: string | null; bodyMarkdown?: string; bodyFormat?: BodyFormat; audience?: Audience };
 
-/** Validates a create/edit body; a project audience must be a project of this org. */
+/** Validates a create/edit body; a project audience must be a project of this org that the sender may see. */
 async function readCampaign(
   c: AppContext,
   orgId: string,
@@ -88,12 +90,13 @@ async function readCampaign(
     const audience = parseAudience(body.audience);
     if (!audience) return { ok: false, error: "audience is invalid" };
     if (audience.type === "project") {
-      const [p] = await c
-        .get("db")
-        .select({ id: projects.id })
-        .from(projects)
-        .where(and(eq(projects.id, audience.projectId), eq(projects.orgId, orgId)));
-      if (!p) return { ok: false, error: "Project not found in this organization" };
+      // Emailing a project's users is for someone who may see that project.
+      const access = await assertProjectAccess(c, audience.projectId);
+      if (!access.ok) return { ok: false, error: access.error };
+      if (access.orgId !== orgId) return { ok: false, error: "Project not found in this organization" };
+      if (!(await hasProjectPermission(c, audience.projectId, "project.view"))) {
+        return { ok: false, error: 'Emailing a project\'s users needs "Open the project" in it' };
+      }
     }
     value.audience = audience;
   }

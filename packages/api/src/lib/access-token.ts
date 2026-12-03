@@ -37,7 +37,8 @@ export const ACCESS_TOKEN_TTL = "15m";
  * `access` rides along as a claim of the same name for SDK sign-ins. The customer
  * states the user's data access on every sign-in, so the session should use what
  * they sent rather than what we happen to have stored; the relay prefers this
- * claim and falls back to `users.config` when it is absent. It is trustworthy for the
+ * claim and, when it is absent, uses the user's configuration for the project
+ * (user_project_access_configs). It is trustworthy for the
  * same reason `src` is — signed with our key, not theirs — and for the same
  * reason it must never be read from anything travelling beside the token.
  *
@@ -54,10 +55,11 @@ export async function mintAccessToken(
   const secret = await getOrgSecret(jwtSecrets, user.orgId);
   if (!secret) throw new MissingOrgSecretError(user.orgId);
 
+  // Only who the user is (and which org's key signed it). Their role and permissions are never
+  // carried here: the API and the relay read them from the database on every request (1 Dec).
   return new SignJWT({
     userId: user.id,
     orgId: user.orgId,
-    role: user.role,
     ...(sessionId ? { sid: sessionId } : {}),
     ...(src ? { src } : {}),
     ...(access != null ? { access } : {}),
