@@ -1,1 +1,1 @@
-ALTER TYPE "public"."analytics_status" ADD VALUE 'used';
+ALTER TYPE "public"."analytics_status" ADD VALUE IF NOT EXISTS 'used';
