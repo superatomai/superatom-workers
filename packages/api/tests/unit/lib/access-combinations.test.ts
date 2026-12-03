@@ -5,7 +5,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { appActions, type Caller } from "../../../src/lib/objects";
+import { appActions, type Caller } from "../../../src/lib/access/rules";
 import { BUILTIN_ACTIONS, OBJECT_ACTIONS, type ObjectAction } from "../../../src/lib/object-policy";
 import { ORG_PERMISSIONS, PROJECT_PERMISSIONS } from "../../../src/lib/permissions";
 import { BUILT_IN_PROJECT_ROLES, effectiveProjectRoleId, projectPermissionsOf, type ProjectRole } from "../../../src/lib/project-roles";

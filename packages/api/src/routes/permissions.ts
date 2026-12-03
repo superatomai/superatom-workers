@@ -3,7 +3,7 @@ import { eq, and, or, isNull, inArray, type SQL } from "drizzle-orm";
 import { apps, objectDenials, objectGrants, objects, organizations, rolePermissions, roles, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware } from "../middleware/auth";
-import { APP_OBJECT_TYPES, appAccess, callerOf, isOwnedType, mayRestrict, type AppAccess } from "../lib/objects";
+import { APP_OBJECT_TYPES, appAccess, callerOf, can, isOwnedType, mayRestrict, sharedFreely, type AppAccess } from "../lib/access";
 import { projectPermissions } from "../middleware/auth";
 import { projectAllowed, scopeOfUser } from "../lib/project-scope";
 import { accessList, appItem, defaultAppOf, shareCeiling } from "../lib/access-list";
@@ -37,6 +37,15 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DENIED_APP = "Not permitted for this app";
 const DENIED_USER = "Not permitted for this user";
 
+/** Whether the caller may change restrictions on an item (lib/access/rules.ts mayRestrict): its owner, org Owner/Admins, the project's Admins. */
+async function callerMayRestrict(c: any, target: { object: { ownerId: string | null }; projectId: string }): Promise<boolean> {
+  return mayRestrict({
+    isItemOwner: !!target.object.ownerId && target.object.ownerId === c.get("userId"),
+    userRole: c.get("userRole"),
+    projectPermissions: await projectPermissions(c, target.projectId),
+  });
+}
+
 /**
  * The app's object when the caller may manage it, or the response to send
  * instead. Another organization's app reads as 403, as before.
@@ -45,7 +54,7 @@ async function managedObject(c: any, appId: string): Promise<{ ok: false; respon
   if (!UUID_RE.test(appId)) return { ok: false, response: c.json({ error: "appId must be a valid UUID" }, 400) };
   const access = await appAccess(c.get("db"), callerOf(c), appId);
   if (!access) return { ok: false, response: c.json({ error: DENIED_APP }, 403) };
-  if (!access.actions.includes("share")) {
+  if (!can(access, "share")) {
     await logRefusal(c, "needs share on this app", { type: "object", id: access.object.id });
     return { ok: false, response: c.json({ error: DENIED_APP }, 403) };
   }
@@ -164,25 +173,22 @@ async function chosenActions(
   if (checked.actions.some((a) => a !== "view") && !(await usesPlatform(db, principal.type, principal.id))) {
     return { ok: false, error: "Only View can be given to someone who does not use the platform" };
   }
-  // What a share may give (lib/access-list.ts shareCeiling): on a dashboard and the like, anything
-  // but delete and hand over; on a project or data source, within the person's role.
+  // What a share may give (lib/access-list.ts shareCeiling): on a dashboard, data source and the
+  // like, anything but delete and hand over; on a project, within the person's role.
   const ceiling = await shareCeiling(db, target, principal);
   if (!ceiling) return { ok: false, error: "They aren't in this project: add them to it first" };
   const beyond = checked.actions.filter((a) => !ceiling.actions.includes(a));
-  if (beyond.length) {
-    const owned = isOwnedType(target.object.type);
-    return {
-      ok: false,
-      error: owned
-        ? beyond.includes("delete")
-          ? "Only its owner can delete it: that can't be shared"
-          : "Everyone in this project can be given View only"
-        : principal.type === "user"
-          ? `Their role here (${ceiling.roleName ?? "none"}) doesn't allow ${beyond.join(", ")}. Change their role in the project to give more.`
-          : "A share with a role or everyone gives View only: what else they may do comes from their role",
-    };
+  return beyond.length ? { ok: false, error: beyondCeiling(target.object.type, principal.type, beyond, ceiling.roleName) } : checked;
+}
+
+/** Why a share asks for more than it may give (shareCeiling), in words for the person sharing. Exported for its tests. */
+export function beyondCeiling(type: string, principalType: string, beyond: ObjectAction[], roleName: string | null): string {
+  if (isOwnedType(type)) {
+    return beyond.includes("delete") ? "Only its owner can delete it: that can't be shared" : "Everyone in this project can be given View only";
   }
-  return checked;
+  if (principalType !== "user") return "A share with a role or everyone gives View only: what else they may do comes from their role";
+  if (sharedFreely(type)) return "Delete comes only from their role in the project: it can't be shared";
+  return `Their role here (${roleName ?? "none"}) doesn't allow ${beyond.join(", ")}. Change their role in the project to give more.`;
 }
 
 /** The ticked actions, in order, if a sharer holding `sharerActions` may give them. Exported for its tests. */
@@ -210,13 +216,9 @@ export function shareRoutes(router: Hono<any>, path: string, resolve: (c: any) =
     return c.json({
       ...(await sharingOf(db, target.object)),
       // For the Permissions panel: what you can give (only what you hold), whether you may take
-      // actions away (lib/objects.ts mayRestrict), and whether it's available to everyone.
+      // actions away, and whether it's available to everyone.
       myActions: target.actions,
-      mayRestrict: mayRestrict({
-        isItemOwner: !!target.object.ownerId && target.object.ownerId === c.get("userId"),
-        userRole: c.get("userRole"),
-        projectPermissions: await projectPermissions(c, target.projectId),
-      }),
+      mayRestrict: await callerMayRestrict(c, target),
       everyone: await openToEveryone(db, target),
     });
   });
@@ -341,13 +343,8 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
     if (!(await projectAllowed(c.get("db"), callerOf(c), target.projectId))) {
       return { ok: false, response: c.json({ error: "Not permitted for this project" }, 403) };
     }
-    // Who may change restrictions here (lib/objects.ts mayRestrict): its owner, org Owner/Admins, the project's Admins.
-    const isOwner = mayRestrict({
-      isItemOwner: !!target.object.ownerId && target.object.ownerId === c.get("userId"),
-      userRole: c.get("userRole"),
-      projectPermissions: await projectPermissions(c, target.projectId),
-    });
-    if (!isOwner && !target.actions.includes("share")) {
+    const isOwner = await callerMayRestrict(c, target);
+    if (!isOwner && !can(target, "share")) {
       await logRefusal(c, "needs share to restrict access", { type: "object", id: target.object.id });
       return { ok: false, response: c.json({ error: "Requires share on this" }, 403) };
     }

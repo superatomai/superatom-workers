@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { apps, projects } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, requirePermission, hasProjectPermission, hasFixed } from "../middleware/auth";
-import { appAccess, callerOf } from "../lib/objects";
+import { appAccess, callerOf, can } from "../lib/access";
 
 /**
  * Icon upload.
@@ -103,7 +103,7 @@ async function denyEntityAccess(
 
   // app → project → org, and the caller may edit it.
   const access = await appAccess(db, callerOf(c), entityId);
-  return access && access.actions.includes("edit") ? null : DENIED;
+  return can(access, "edit") ? null : DENIED;
 }
 
 /**

@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware } from "../middleware/auth";
-import { accessibleApps, appAccess, callerOf, legacyPermission, type AppAccess } from "../lib/objects";
+import { accessibleApps, appAccess, callerOf, can, legacyPermission, type AppAccess } from "../lib/access";
 import { ownerNames } from "../lib/owner-names";
 
 const myApps = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -28,7 +28,7 @@ function shape(a: AppAccess, names?: ReadonlyMap<string, string>) {
 
 /**
  * GET /my/apps
- * Every app the signed-in user may use (lib/objects.ts accessibleApps): all of
+ * Every app the signed-in user may use (lib/access accessibleApps): all of
  * the organization's for an Owner or Admin; otherwise what they own, what is
  * shared with them, their role or the organization, and anything open to
  * everyone. A super admin belongs to no organization and gets none, as before.
@@ -49,7 +49,7 @@ myApps.get("/:appId", async (c) => {
   if (!access) {
     return c.json({ error: "App not found" }, 404);
   }
-  if (!access.actions.includes("view")) {
+  if (!can(access, "view")) {
     return c.json({ error: "Forbidden" }, 403);
   }
   return c.json(shape(access));

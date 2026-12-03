@@ -7,12 +7,13 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { apps, objectDenials, objectGrants, objects, organizations, projectMembers, rolePermissions, roles, userPermissionLimits, users } from "../db/schema";
 import type { Database } from "../db";
-import { GRAPH_OBJECT_TYPES, PROJECT_OBJECT, SOURCE_OBJECT, appActions, graphItemActions, isOwnedType, objectActions, sourceActions, type AppAccess, type Caller, type ObjectAccess } from "./objects";
+import {
+  GRAPH_OBJECT_TYPES, ITEM_SHAREABLE, PROJECT_OBJECT, SOURCE_OBJECT, appActions, graphItemActions, isOwnedType, objectActions, sharedFreely, sourceActions,
+  type AppAccess, type Caller, type ObjectAccess,
+} from "./access";
 import { isObjectAction, type ObjectAction } from "./object-policy";
-import { orgRoleOf, permissionsOf, type UserRoleKind } from "./permissions";
+import { isAdminEverywhere, orgRoleOf, permissionsOf, type UserRoleKind } from "./permissions";
 import { effectiveProjectRoleId, projectPermissionsOf, projectRolesById, type ProjectRole } from "./project-roles";
-
-const ADMIN_EVERYWHERE = ["owner", "admin"];
 
 export type AccessEntry = {
   userId: string;
@@ -103,7 +104,7 @@ export const sourceItem = (a: Pick<ObjectAccess, "object" | "orgId" | "projectId
 
 /** One person's entry, from the real decision code. Pure, for its tests. */
 export function accessEntryFor(p: PersonInput, item: ListItem): AccessEntry {
-  const adminEverywhere = ADMIN_EVERYWHERE.includes(p.orgRole);
+  const adminEverywhere = isAdminEverywhere(p.orgRole);
   const signsIn = adminEverywhere || p.orgPermissions.includes("platform.access");
   const caller: Caller = {
     userId: p.userId,
@@ -114,7 +115,7 @@ export function accessEntryFor(p: PersonInput, item: ListItem): AccessEntry {
     projectScope: null,
     permissions: [...p.orgPermissions],
     projectPermissions: new Map([[item.projectId, projectPermissionsOf({ orgRole: p.orgRole, orgPermissions: p.orgPermissions }, p.projectRole, p.ownsProject)]]),
-    // The project's owner can do anything with everything in it (lib/objects.ts appActions).
+    // The project's owner can do anything with everything in it (lib/access/rules.ts, rule 2).
     ...(p.ownsProject && p.orgPermissions.includes("platform.access") ? { ownsProjects: new Set([item.projectId]) } : {}),
   };
   const actions = item.decide(caller, p.onItem, p.onProject, p.inProject);
@@ -157,10 +158,10 @@ export async function itemFor(db: Database, target: Pick<ObjectAccess, "object" 
 }
 
 /**
- * The most a share may give. On an owned item (dashboard, report, chat agent, app): anything
- * its owner picks but delete and hand over, to a person who signs in or a role; someone
- * who can't sign in, or everyone in the org, View only. On a project or data source
- * (role-based): a person, only what their role gives; a role or everyone, View only.
+ * The most a share may give (lib/access/rules.ts, rule 6). To a person who signs in: on an
+ * owned item or a data source, anything but delete and hand over; on a project, only what
+ * their role gives. To a role: on an owned item, anything but delete and hand over; else
+ * View. Someone who can't sign in, or everyone in the org: View only.
  * Null: the person isn't in the item's project.
  */
 export async function shareCeiling(
@@ -175,11 +176,8 @@ export async function shareCeiling(
   const entry = (await accessList(db, target, await itemFor(db, target))).find((e) => e.userId === principal.id);
   if (!entry || (!entry.inProject && entry.via !== "owner")) return null;
   if (!entry.signsIn) return { actions: ["view"], roleName: entry.roleName };
-  return { actions: owned ? [...ITEM_SHAREABLE] : entry.base, roleName: entry.roleName };
+  return { actions: sharedFreely(target.object.type) ? [...ITEM_SHAREABLE] : entry.base, roleName: entry.roleName };
 }
-
-/** What may be shared on an owned item: everything but delete and hand over (its owner's alone). */
-const ITEM_SHAREABLE: readonly ObjectAction[] = ["view", "create", "edit", "share", "disable"];
 
 /** The org's default app (open to everyone), for appItem. */
 export async function defaultAppOf(db: Database, orgId: string): Promise<string | null> {

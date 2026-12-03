@@ -7,7 +7,7 @@ import type { Env, AppVariables } from "../types";
 import { getOrgSecret, isSecretBoundToUser, secretKeyFor } from "../lib/org-secrets";
 import { FIXED, hasFixedPower, orgRoleOf, permissionsOf, type FixedPower, type Permission } from "../lib/permissions";
 import { withDbRetry } from "../lib/db-retry";
-import { callerOf, loadProjectPermissions } from "../lib/objects";
+import { callerOf, loadProjectPermissions } from "../lib/access";
 import { logRefusal } from "../lib/access-log";
 
 type AuthContext = Context<{ Bindings: Env; Variables: AppVariables }>;

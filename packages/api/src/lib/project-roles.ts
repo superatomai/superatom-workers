@@ -5,7 +5,7 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { objects, projectMembers, rolePermissions, roles, users } from "../db/schema";
 import type { Database } from "../db";
-import { BUILT_IN_ROLES, PROJECT_PERMISSIONS, orgRoleOf, roleAndPermissions, withRequirementsMet, type BuiltInRole, type Permission } from "./permissions";
+import { BUILT_IN_ROLES, PROJECT_PERMISSIONS, isAdminEverywhere, orgRoleOf, roleAndPermissions, withRequirementsMet, type BuiltInRole, type Permission } from "./permissions";
 
 export type BuiltInProjectRole = "project_admin" | "project_viewer";
 
@@ -15,16 +15,13 @@ export const BUILT_IN_PROJECT_ROLES: Record<BuiltInProjectRole, readonly Permiss
   project_viewer: PROJECT_PERMISSIONS.filter((p) => p.endsWith(".view")),
 };
 
-/** Org roles that are project Admin in every project. */
-const ADMIN_EVERYWHERE = ["owner", "admin", "super_admin"];
-
 /**
  * Which project role someone may hold: "none" (an org Owner/Admin, Admin everywhere),
  * "runtime" (can't sign in: no role, they see only what's shared with them), or "any" (must be given one).
  */
 export type ProjectRoleRule = "none" | "runtime" | "any";
 export function projectRoleRuleOf(orgRole: string, orgPermissions: readonly string[]): ProjectRoleRule {
-  if (ADMIN_EVERYWHERE.includes(orgRole)) return "none";
+  if (isAdminEverywhere(orgRole)) return "none";
   return orgPermissions.includes("platform.access") ? "any" : "runtime";
 }
 
@@ -67,7 +64,7 @@ export type ProjectPerson = { userId: string; orgRole: string; orgPermissions: r
 
 /** What one person may do in a project: from their org role, owning it, or their role there. */
 export function projectPermissionsOf(person: Omit<ProjectPerson, "userId">, role: ProjectRole | null, ownsProject = false): Permission[] {
-  if (ADMIN_EVERYWHERE.includes(person.orgRole)) return [...PROJECT_PERMISSIONS];
+  if (isAdminEverywhere(person.orgRole)) return [...PROJECT_PERMISSIONS];
   if (!person.orgPermissions.includes("platform.access")) return [];
   if (ownsProject) return [...PROJECT_PERMISSIONS];
   if (!role) return [];
@@ -128,7 +125,7 @@ export async function projectRolesOf(db: Database, userId: string, projectIds: s
  * never enough, whatever it ticks: full control goes to someone already trusted with it.
  */
 export function mayReceiveProject(orgRole: string | null | undefined, roleInProject: ProjectRole | null): boolean {
-  return (!!orgRole && ADMIN_EVERYWHERE.includes(orgRole)) || (roleInProject?.isSystem === true && roleInProject.key === "project_admin");
+  return isAdminEverywhere(orgRole) || (roleInProject?.isSystem === true && roleInProject.key === "project_admin");
 }
 
 /**
@@ -176,7 +173,7 @@ export async function projectRoleHolders(db: Database, orgId: string, projectId:
     const orgRole = orgRoleOf(p);
     const inProject = orgRole === "owner" || p.projectScope !== "selected" || rowOf.has(p.id);
     if (!inProject) continue;
-    const isAdmin = ADMIN_EVERYWHERE.includes(orgRole);
+    const isAdmin = isAdminEverywhere(orgRole);
     const signsIn = isAdmin || (p.roleIsSystem ? (BUILT_IN_ROLES[orgRole as BuiltInRole] ?? []).includes("platform.access") : signInRoles.has(p.roleId ?? ""));
     if (!signsIn) continue;
     const held = isAdmin || p.id === ownerId ? adminId : effectiveProjectRoleId(rowOf.get(p.id) ?? null, p.projectScope, p.allProjectsRoleId);
@@ -196,7 +193,7 @@ async function projectsOwnedBy(db: Database, userId: string, projectIds: string[
 /** A person's permissions in each of `projectIds`, in one round of queries. */
 export async function projectPermissionsIn(db: Database, person: ProjectPerson, projectIds: string[]): Promise<Map<string, Permission[]>> {
   // Owner, Admin and the super admin hold everything everywhere: nothing to look up.
-  if (ADMIN_EVERYWHERE.includes(person.orgRole)) return new Map(projectIds.map((pid) => [pid, [...PROJECT_PERMISSIONS]]));
+  if (isAdminEverywhere(person.orgRole)) return new Map(projectIds.map((pid) => [pid, [...PROJECT_PERMISSIONS]]));
   const [rolesIn, owned] = await Promise.all([projectRolesOf(db, person.userId, projectIds), projectsOwnedBy(db, person.userId, projectIds)]);
   return new Map(projectIds.map((pid) => [pid, projectPermissionsOf(person, rolesIn.get(pid) ?? null, owned.has(pid))]));
 }

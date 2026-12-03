@@ -117,10 +117,11 @@ describe("accessEntryFor: one person's row in an item's Access panel", () => {
     assert.deepEqual(entry({ inProject: false, onItem: on([...BUILTIN_ACTIONS.manage]) }).actions, []);
   });
 
-  it("a data source: a project Viewer views it; a share can't add edit; outside the project nothing", () => {
+  it("a data source: a project Viewer views it; shared Edit, they edit; outside the project nothing", () => {
     const viewer = role("project_viewer", "Viewer");
     assert.ok(entry({ projectRole: viewer }, source).actions.includes("view"));
-    assert.ok(!entry({ projectRole: viewer, onItem: on(["view", "edit"]), shared: ["view", "edit"] }, source).actions.includes("edit"));
+    assert.ok(!entry({ projectRole: viewer }, source).actions.includes("edit"));
+    assert.ok(entry({ projectRole: viewer, onItem: on(["view", "edit"]), shared: ["view", "edit"] }, source).actions.includes("edit"));
     assert.deepEqual(entry({ projectRole: viewer, inProject: false }, source).actions, []);
   });
 

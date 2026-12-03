@@ -91,7 +91,7 @@ export async function resolveRecipients(
   if (audience.type === "members") conds.push(eq(users.role, "member"));
   if (audience.type === "users") conds.push(inArray(users.id, audience.userIds));
   if (audience.type === "project") {
-    // Same rule as /my/apps (lib/objects.ts): admins see every app; others see
+    // Same rule as /my/apps (lib/access): admins see every app; others see
     // what they own, what is shared with them, their role or the org, and default apps.
     const pid = audience.projectId;
     conds.push(

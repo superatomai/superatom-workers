@@ -10,7 +10,7 @@ import { BUILT_IN_PROJECT_ROLES, findProjectRole, mayReceiveProject, permissions
 import { RESERVED_KEYS, checkedPermissions, keyFrom } from "./roles";
 import { writeTogether } from "../lib/write-together";
 import { actorOf, logAccess } from "../lib/access-log";
-import { callerOf, projectAccess, projectPowers, projectsAccess, projectsSharedWith, projectsWithGraphItems, type ProjectAccess } from "../lib/objects";
+import { callerOf, projectAccess, projectPowers, projectsAccess, projectsSharedWith, projectsWithGraphItems, type ProjectAccess } from "../lib/access";
 
 export const DEFAULT_DESIGN_SYSTEM = {
   colors: {
@@ -58,7 +58,7 @@ const accessFor = async (c: ProjectsContext, projectId: string) =>
   c.get("projectAccess") ?? (await projectAccess(c.get("db"), callerOf(c), projectId));
 
 /**
- * Whether the caller may rename or delete the project (lib/objects.ts projectPowers):
+ * Whether the caller may rename or delete the project (lib/access/rules.ts projectPowers):
  * their org permissions and their role in the project, already loaded with `access`.
  */
 const powersOf = (c: ProjectsContext, access: ProjectAccess | null | undefined) => {
@@ -477,7 +477,7 @@ projectsRouter.delete("/:projectId/members/:userId", async (c) => {
 /**
  * PUT /orgs/:orgId/projects/:projectId/owner — { userId }
  * Transfer the project to another active user of the organization. Only its
- * current owner may (the `handover` action, lib/objects.ts onlyOwnerHandsOver),
+ * current owner may (the `handover` action, lib/access/rules.ts onlyOwnerHandsOver),
  * not an org Owner or Admin. The new owner must already be one of its Admins
  * (mayReceiveProject), able to sign in and reach the project; the old one keeps
  * only what their role gives. The creator stays recorded as created_by.

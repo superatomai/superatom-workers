@@ -354,8 +354,14 @@ await attack(
   { note: "refused before looking the share up" }
 );
 await attack("A project Viewer", "reads who has access to the project", () => call("GET", `/projects/${A}/access`, analyst.token), refused);
-await attack("The Owner", "gives a project Viewer Manager on a data source (beyond their role)",
-  () => call("POST", `/projects/${A}/sources/sim-${stamp}/grants`, owner.token, { principalType: "user", principalId: analyst.id, actions: ["view", "edit", "share"] }), refused);
+// A share on a data source gives what was ticked, beyond the role; delete only ever comes from the role (3 Dec).
+await attack("The Owner", "gives a project Viewer Edit and Share on a data source (beyond their role)",
+  () => call("POST", `/projects/${A}/sources/sim-${stamp}/grants`, owner.token, { principalType: "user", principalId: analyst.id, actions: ["view", "edit", "share"] }), (r) => r.s === 201, { allowed: true });
+await attack("That project Viewer", "can now edit and share that data source",
+  async () => (await call("GET", `/projects/${A}/my-access`, analyst.token)).b?.sourceActions?.[`sim-${stamp}`] ?? [],
+  (actions) => ["view", "edit", "share"].every((a) => actions.includes(a)) && !actions.includes("delete"), { allowed: true, note: "view, edit, share; no delete" });
+await attack("The Owner", "gives a project Viewer Delete on a data source by a share",
+  () => call("POST", `/projects/${A}/sources/sim-${stamp}/grants`, owner.token, { principalType: "user", principalId: projectEditor.id, actions: ["view", "delete"] }), refused);
 await attack("A project Viewer", "manages the whole project's access", () => call("GET", `/projects/${A}/grants`, analyst.token), refused);
 
 console.log("\nTaking an action away on a dashboard: its owner, an org Owner or Admin, or the project's Admins");
@@ -482,8 +488,9 @@ const T = await newApp("Transfer");
 await attack("An Admin (not its owner)", "transfers a dashboard", () => transferApp(T, admin1.id, admin1.token), refused);
 await attack("The dashboard's owner", "transfers it to someone who cannot sign in", () => transferApp(T, member.id), refused);
 await attack("The dashboard's owner", "transfers it to the curator", () => transferApp(T, curator.id), (r) => r.s === 200, { allowed: true });
-await attack("The old owner (the org Owner)", "takes the dashboard back", () => transferApp(T, owner.id), refused);
-await attack("The new owner", "transfers it back", () => transferApp(T, owner.id, curator.token), (r) => r.s === 200, { allowed: true });
+// The org Owner also owns project A, and a project's owner can do anything with everything in it (1 Dec).
+await attack("The project's owner (the org Owner)", "takes the dashboard back", () => transferApp(T, owner.id), (r) => r.s === 200, { allowed: true });
+await attack("The curator, no longer its owner", "transfers it", () => transferApp(T, curator.id, curator.token), refused);
 
 console.log("\nA project's own roles stay in that project");
 const reporter = await tryProjectRole(A, "Reporter", ["project.view", "report.create"]);

@@ -4,7 +4,7 @@ import { users, organizations, apps, projects } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware } from "../middleware/auth";
 import { roleAndPermissions } from "../lib/permissions";
-import { accessibleApps, legacyPermission } from "../lib/objects";
+import { accessibleApps, legacyPermission } from "../lib/access";
 import { allowedProjects } from "../lib/project-scope";
 // Sign-in's database calls get two retries (three attempts) through this helper.
 import { errorInfo, withDbRetry } from "../lib/db-retry";
@@ -449,7 +449,7 @@ auth.get("/me", authMiddleware, async (c) => {
         .limit(1)
     : [null];
 
-  // The apps this user may use: the same rule /my/apps uses (lib/objects.ts),
+  // The apps this user may use: the same rule /my/apps uses (lib/access),
   // so the two lists cannot disagree.
   const caller = {
     userId,

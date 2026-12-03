@@ -4,7 +4,7 @@ import { accessConfigs, users, apps, roles, objects, objectGrants, projects, pro
 import { PROJECT_SCOPES, allowedProjects, projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
 import { findProjectRole, permissionsOfRole, projectRoleError, projectRoleRule, projectRoleRuleOf, type ProjectRoleRule } from "../lib/project-roles";
 import { actorOf, logAccess } from "../lib/access-log";
-import { legacyPermission } from "../lib/objects";
+import { legacyPermission } from "../lib/access";
 import { isObjectAction, levelForActions } from "../lib/object-policy";
 import type { Database } from "../db";
 import { validatePassword } from "../lib/password-policy";

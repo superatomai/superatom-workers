@@ -10,12 +10,13 @@ import {
   accessibleApps,
   appAccess,
   callerOf,
+  can,
   ensureAppObjects,
   legacyPermission,
   projectAccess,
   projectActionDenied,
   type AppAccess,
-} from "../lib/objects";
+} from "../lib/access";
 import { projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
 import { OBJECT_ACTIONS } from "../lib/object-policy";
@@ -31,7 +32,7 @@ const appsRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
  * organization — without it, any authenticated user could read, and any admin
  * could modify or delete, apps belonging to any other tenant.
  *
- * Each route checks the specific action returned by lib/objects.ts.
+ * Each route checks the specific action returned by lib/access.
  * Explicit denies can remove an action even from an org Owner or Admin.
  */
 const DENIED_PROJECT = "Not permitted for this project";
@@ -95,7 +96,7 @@ async function requireLevel(
 ): Promise<{ ok: false; response: Response } | { ok: true; access: AppAccess }> {
   const access = await appAccess(c.get("db"), callerOf(c), appId);
   if (!access) return { ok: false, response: c.json({ error: "App not found" }, 404) };
-  if (!access.actions.includes(needed)) {
+  if (!can(access, needed)) {
     await logRefusal(c, `needs ${needed} on this app`, { type: "object", id: access.object.id });
     const error = needed === "handover" ? "Only the owner can transfer this" : DENIED_APP;
     return { ok: false, response: c.json({ error }, 403) };
@@ -139,7 +140,7 @@ appsRouter.post("/projects/:projectId/apps", authMiddleware, async (c) => {
   if (denied) return c.json({ error: denied }, 403);
   const caller = callerOf(c);
   const projectRights = await projectAccess(db, caller, projectId);
-  const canCreate = projectRights?.actions.includes("create") || (await hasProjectPermission(c, projectId, CREATE_PERMISSION[type]));
+  const canCreate = can(projectRights, "create") || (await hasProjectPermission(c, projectId, CREATE_PERMISSION[type]));
   if (!canCreate || await projectActionDenied(db, caller, projectId, "create")) {
     return c.json({ error: "Not permitted to create this app in the project" }, 403);
   }
@@ -206,10 +207,10 @@ appsRouter.put("/apps/:appId", authMiddleware, async (c) => {
 
   const checked = await requireLevel(c, appId, "edit");
   if (!checked.ok) return checked.response;
-  if ((body.type !== undefined || body.isDefault !== undefined) && !checked.access.actions.includes("share")) {
+  if ((body.type !== undefined || body.isDefault !== undefined) && !can(checked.access, "share")) {
     return c.json({ error: DENIED_APP }, 403);
   }
-  if (body.isActive !== undefined && !checked.access.actions.includes("disable")) {
+  if (body.isActive !== undefined && !can(checked.access, "disable")) {
     return c.json({ error: DENIED_APP }, 403);
   }
 
@@ -290,7 +291,7 @@ appsRouter.put("/apps/:appId", authMiddleware, async (c) => {
 /**
  * PUT /apps/:appId/owner — { userId }
  * Transfer the app to another active member of the same organization. Only its
- * current owner may (lib/objects.ts onlyOwnerHandsOver), not an org Owner or
+ * current owner may (lib/access/rules.ts onlyOwnerHandsOver), not an org Owner or
  * Admin. The creator stays recorded as created_by.
  */
 appsRouter.put("/apps/:appId/owner", authMiddleware, async (c) => {

@@ -5,7 +5,7 @@ import { withTransaction, type Tx } from "../db/tx";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, projectPermissions, requireProjectPermission } from "../middleware/auth";
 import { PROJECT_PERMISSIONS, roleAndPermissions } from "../lib/permissions";
-import { callerOf, graphItemKey, graphItemsAccess, reachesGraphThroughItems, type GraphItemRef } from "../lib/objects";
+import { callerOf, graphItemKey, graphItemsAccess, reachesGraphThroughItems, type GraphItemRef } from "../lib/access";
 import type { ObjectAction } from "../lib/object-policy";
 import { projectPermissionsIn } from "../lib/project-roles";
 import { assertProjectAccess, type AppContext } from "../lib/project-access";

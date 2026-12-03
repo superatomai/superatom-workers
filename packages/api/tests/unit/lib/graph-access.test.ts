@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { graphItemActions, isOwnedType, type Caller } from "../../../src/lib/objects";
+import { graphItemActions, isOwnedType, type Caller } from "../../../src/lib/access/rules";
 import { OBJECT_ACTIONS, type ObjectAction } from "../../../src/lib/object-policy";
 import { PROJECT_PERMISSIONS } from "../../../src/lib/permissions";
 import { refusalFor } from "../../../src/routes/graph";

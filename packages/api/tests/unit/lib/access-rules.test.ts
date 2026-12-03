@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { appActions, legacyPermission, mayRestrict, objectActions, projectPowers, type Caller } from "../../../src/lib/objects";
+import { appActions, isOrgAdmin, isProjectAdmin, legacyPermission, mayRestrict, objectActions, projectPowers, sharedFreely, signsIn, sourceActions, type Caller } from "../../../src/lib/access/rules";
+import { beyondCeiling } from "../../../src/routes/permissions";
 import { BUILTIN_ACTIONS, OBJECT_ACTIONS, type ObjectAction } from "../../../src/lib/object-policy";
-import { PROJECT_PERMISSIONS, requirementsOf } from "../../../src/lib/permissions";
+import { PROJECT_PERMISSIONS, isAdminEverywhere, requirementsOf } from "../../../src/lib/permissions";
+import { can } from "../../../src/lib/access";
 import { BUILT_IN_PROJECT_ROLES } from "../../../src/lib/project-roles";
 
 describe("legacy sharing compatibility", () => {
@@ -298,5 +300,103 @@ describe("projectPowers: renaming or deleting a project itself", () => {
   it("gives nothing without access, and never treats a missing owner as the caller", () => {
     assert.deepEqual(projectPowers(null, someone), { canRename: false, canDelete: false });
     assert.equal(projectPowers(project(OBJECT_ACTIONS, null), someone).canDelete, false);
+  });
+});
+
+// ── Who someone is: the checks every rule shares ──────────────────────────────
+describe("who someone is", () => {
+  it("isOrgAdmin: org Owners and Admins (org_admin) and the super admin, nobody else", () => {
+    assert.equal(isOrgAdmin(admin), true);
+    assert.equal(isOrgAdmin(superAdmin), true);
+    assert.equal(isOrgAdmin(member), false);
+  });
+
+  it("signsIn: an Owner/Admin always; anyone else only with platform.access", () => {
+    assert.equal(signsIn(admin), true);
+    assert.equal(signsIn(withPermissions(["platform.access"])), true);
+    assert.equal(signsIn(member), false);
+  });
+
+  it("isProjectAdmin: every project permission there, and nothing less", () => {
+    assert.equal(isProjectAdmin(PROJECT_PERMISSIONS), true);
+    assert.equal(isProjectAdmin(PROJECT_PERMISSIONS.slice(1)), false);
+    assert.equal(isProjectAdmin([]), false);
+  });
+
+  it("isAdminEverywhere: org Owner, Admin and the super admin; never a member or custom role", () => {
+    for (const role of ["owner", "admin", "super_admin"]) assert.equal(isAdminEverywhere(role), true, role);
+    for (const role of ["member", "analyst", "", null, undefined]) assert.equal(isAdminEverywhere(role), false, String(role));
+  });
+});
+
+// ── Data sources ──────────────────────────────────────────────────────────────
+describe("data source actions", () => {
+  const PROJECT = "p-1";
+  const signedIn = (projectPermissions: string[]): Caller => ({
+    ...withPermissions(["platform.access"]), projectPermissions: new Map([[PROJECT, projectPermissions]]),
+  });
+  const source = (over: Partial<{ ownerId: string | null; status: string }> = {}) =>
+    ({ ownerId: null, status: "active", orgId: ORG, type: "source", projectId: PROJECT, ...over }) as Parameters<typeof sourceActions>[4] & object;
+
+  it("with no row of its own, takes the project's actions minus its restrictions, never hand over", () => {
+    const caller = signedIn(["source.view"]);
+    assert.deepEqual(sourceActions(caller, PROJECT, ["view", "edit", "handover"], ["edit"], null, [], []), ["view"]);
+  });
+
+  it("a share gives what was ticked, beyond the role: a Viewer shared Edit can edit", () => {
+    const caller = signedIn(["source.view"]);
+    assert.deepEqual(sourceActions(caller, PROJECT, ["view"], [], source(), ["view", "edit", "share"], []), ["view", "edit", "share"]);
+  });
+
+  it("a share never gives delete or hand over (those come from the role or owning it)", () => {
+    const caller = signedIn(["source.view"]);
+    assert.deepEqual(sourceActions(caller, PROJECT, ["view"], [], source(), ["view", "delete", "handover"], []), ["view"]);
+  });
+
+  it("someone who can't sign in gets View only from a share", () => {
+    const runtime: Caller = { ...member, projectPermissions: new Map([[PROJECT, []]]) };
+    assert.deepEqual(sourceActions(runtime, PROJECT, [], [], source(), ["view", "edit"], []), ["view"]);
+  });
+
+  it("a restriction on the project or the source takes a shared action away", () => {
+    const caller = signedIn(["source.view"]);
+    assert.deepEqual(sourceActions(caller, PROJECT, ["view"], [], source(), ["view", "edit"], ["edit"]), ["view"]);
+    assert.deepEqual(sourceActions(caller, PROJECT, ["view"], ["edit"], source(), ["view", "edit"], []), ["view"]);
+  });
+
+  it("a disabled source only for those who can share or disable it", () => {
+    const caller = signedIn(["source.view"]);
+    assert.deepEqual(sourceActions(caller, PROJECT, ["view"], [], source({ status: "disabled" }), [], []), []);
+    assert.ok(sourceActions(admin, PROJECT, ["view"], [], source({ status: "disabled" }), [], []).includes("disable"));
+  });
+
+  it("sharedFreely: owned items and data sources, never a project", () => {
+    for (const type of ["dashboard", "report", "chat_agent", "app", "domain", "concept", "source"]) assert.equal(sharedFreely(type), true, type);
+    assert.equal(sharedFreely("project"), false);
+  });
+});
+
+describe("beyondCeiling: why a share asks for too much", () => {
+  it("owned item: delete is its owner's; anything else to everyone is View only", () => {
+    assert.match(beyondCeiling("dashboard", "user", ["delete"], null), /Only its owner can delete it/);
+    assert.match(beyondCeiling("dashboard", "org", ["edit"], null), /View only/);
+  });
+
+  it("data source: a person can't be given delete; a role or everyone gets View only", () => {
+    assert.match(beyondCeiling("source", "user", ["delete"], "Viewer"), /Delete comes only from their role/);
+    assert.match(beyondCeiling("source", "role", ["edit"], null), /gives View only/);
+  });
+
+  it("project: no more than their role", () => {
+    assert.match(beyondCeiling("project", "user", ["edit"], "Viewer"), /Their role here \(Viewer\) doesn't allow edit/);
+  });
+});
+
+describe("can", () => {
+  it("is true only when the item was found and its actions include the one asked", () => {
+    assert.equal(can({ actions: ["view", "edit"] }, "edit"), true);
+    assert.equal(can({ actions: ["view"] }, "edit"), false);
+    assert.equal(can(null, "view"), false);
+    assert.equal(can(undefined, "view"), false);
   });
 });

@@ -1,5 +1,5 @@
 import type { Database } from "./db";
-import type { ProjectAccess } from "./lib/objects";
+import type { ProjectAccess } from "./lib/access";
 
 export type Env = {
   DATABASE_URL: string;

@@ -5,8 +5,8 @@ import type { Env, AppVariables } from "../types";
 import { authMiddleware, projectPermissions } from "../middleware/auth";
 import {
   GRAPH_OBJECT_TYPES, PROJECT_OBJECT, SOURCE_OBJECT, callerOf, ensureAppObjects, graphItemKey, graphItemsAccess,
-  projectAccess, sourceAccess, sourceLevels, sourceRef, type GraphObjectType,
-} from "../lib/objects";
+  can, projectAccess, sourceAccess, sourceLevels, sourceRef, type GraphObjectType,
+} from "../lib/access";
 import { denialRoutes, refuseSdkChange, shareRoutes, withNames, type ShareTarget } from "./permissions";
 import { accessList, appItem, defaultAppOf, graphItem, personAccess, projectItem, sourceItem } from "../lib/access-list";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
@@ -117,7 +117,7 @@ shareRoutes(accessRouter, `${GRAPH_ITEM}/grants`, async (c) => {
   if (refused) return { ok: false, response: refused };
   const target = await graphItemTarget(c);
   if (!target) return { ok: false, response: c.json({ error: NO_ITEM }, 404) };
-  if (!target.actions.includes("share")) {
+  if (!can(target, "share")) {
     await logRefusal(c, "needs share on this item", { type: "object", id: target.object.id });
     return { ok: false, response: c.json({ error: DENIED }, 403) };
   }
@@ -133,7 +133,7 @@ denialRoutes(accessRouter, `${GRAPH_ITEM}/denials`, async (c) => {
 accessRouter.get(`${GRAPH_ITEM}/access-list`, async (c) => {
   const target = await graphItemTarget(c);
   if (!target) return c.json({ error: NO_ITEM }, 404);
-  if (!target.actions.includes("share")) return c.json({ error: DENIED }, 403);
+  if (!can(target, "share")) return c.json({ error: DENIED }, 403);
   return c.json({ people: await accessList(c.get("db"), target, () => graphItem(target)) });
 });
 

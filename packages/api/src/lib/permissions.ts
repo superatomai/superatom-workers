@@ -175,10 +175,11 @@ export const PERMISSION_CATALOGUE = [
     label: "Programs and updates",
     level: "project",
     permissions: [
-      { key: "program.view", label: "View dashboard programs", requires: [IN_A_PROJECT] },
-      { key: "program.publish", label: "Publish, unpublish and pin dashboard programs", requires: ["program.view"] },
-      // Deciding who may use a program's tools and screens: you must see the programs first.
-      { key: "program.access", label: "Decide which program tools and screens the assistant and each member may use", requires: ["program.view"] },
+      // A program is anything built and versioned in the project: a dashboard, a workflow, a piece of UI.
+      { key: "program.view", label: "View programs and their versions", requires: [IN_A_PROJECT] },
+      { key: "program.publish", label: "Publish, unpublish and pin programs", requires: ["program.view"] },
+      // Not whether they can open programs: who else may use each one. You must see the programs first.
+      { key: "program.access", label: "Choose who may use each program: the assistant and each member", requires: ["program.view"] },
       { key: "update.view", label: "View the project's engine updates", requires: [IN_A_PROJECT] },
       { key: "update.apply", label: "Update the project's engine servers", requires: ["update.view"] },
     ],
@@ -316,6 +317,11 @@ export function withRequirementsMet(held: Permission[], within: readonly string[
 
 /** Roles that manage other members; only the Owner gives, changes or removes them. */
 export const ADMIN_ROLES: readonly string[] = ["owner", "admin"];
+
+/** An org Owner or Admin, or the platform super admin: Admin in every project, with no project role. */
+export function isAdminEverywhere(orgRole: string | null | undefined): boolean {
+  return orgRole === "super_admin" || ADMIN_ROLES.includes(orgRole ?? "");
+}
 
 /**
  * Powers fixed to the built-in roles in code, never part of any role. Each maps

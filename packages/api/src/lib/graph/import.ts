@@ -93,7 +93,7 @@ function checkFile(raw: unknown, projectId: string): ImportFile {
 
 /**
  * Owner of a node the import creates. The built-ins (shared / default) have none: the project's
- * Admins and anyone whose role has instructions.edit change them (lib/objects.ts graphItemActions).
+ * Admins and anyone whose role has instructions.edit change them (lib/access/rules.ts graphItemActions).
  */
 export const newNodeOwner = (n: Pick<NodeRow, "kind" | "name" | "meta">, userId: string): string | null =>
   n.kind === "domain" && isBuiltIn(n) ? null : userId;
