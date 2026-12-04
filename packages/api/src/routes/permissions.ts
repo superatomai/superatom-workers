@@ -1,9 +1,9 @@
 import { Hono } from "hono";
-import { eq, and, or, isNull, inArray, type SQL } from "drizzle-orm";
+import { eq, and, or, isNull, inArray } from "drizzle-orm";
 import { apps, objectDenials, objectGrants, objects, organizations, rolePermissions, roles, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware } from "../middleware/auth";
-import { APP_OBJECT_TYPES, appAccess, callerOf, can, isOwnedType, mayRestrict, sharedFreely, type AppAccess } from "../lib/access";
+import { APP_OBJECT_TYPES, appAccess, callerOf, can, givenByOwners, isOwnedType, mayRestrict, roleRestrictionsOn, sharedFreely, type AppAccess } from "../lib/access";
 import { projectPermissions } from "../middleware/auth";
 import { projectAllowed, scopeOfUser } from "../lib/project-scope";
 import { accessList, appItem, defaultAppOf, shareCeiling } from "../lib/access-list";
@@ -38,13 +38,33 @@ const DENIED_APP = "Not permitted for this app";
 const DENIED_USER = "Not permitted for this user";
 
 /** Whether the caller may change restrictions on an item (lib/access/rules.ts mayRestrict): its owner, org Owner/Admins, the project's Admins. */
-async function callerMayRestrict(c: any, target: { object: { ownerId: string | null }; projectId: string }): Promise<boolean> {
+async function callerMayRestrict(c: any, target: ShareTarget): Promise<boolean> {
+  if (givenByOwners(target.object.type).length) return can(target, "handover");
   return mayRestrict({
     isItemOwner: !!target.object.ownerId && target.object.ownerId === c.get("userId"),
     userRole: c.get("userRole"),
     projectPermissions: await projectPermissions(c, target.projectId),
   });
 }
+
+async function projectOwnerOf(db: Database, projectId: string): Promise<string | null> {
+  const [project] = await db.select({ ownerId: objects.ownerId }).from(objects)
+    .where(and(eq(objects.type, "project"), eq(objects.refId, projectId))).limit(1);
+  return project?.ownerId ?? null;
+}
+
+/**
+ * The restrictions on the caller's own role here, which they may not lift: only someone above them
+ * does. None for its owner, the project's owner and the org Owner, who are above every role here.
+ */
+async function onOwnRole(c: any, target: ShareTarget): Promise<{ id: string; action: string }[]> {
+  const db: Database = c.get("db");
+  const caller = callerOf(c);
+  if (hasFixedPower(caller.orgRole, "manageRoles") || target.object.ownerId === caller.userId) return [];
+  const restrictions = await roleRestrictionsOn(db, caller, target.object.id);
+  return restrictions.length && (await projectOwnerOf(db, target.projectId)) === caller.userId ? [] : restrictions;
+}
+const OWN_ROLE = "That was taken away from your own role. Only its owner, the project's owner or the org Owner can give it back";
 
 /**
  * The app's object when the caller may manage it, or the response to send
@@ -157,18 +177,34 @@ async function usesPlatform(db: Database, principalType: string, principalId: st
 /** What a share may carry: every action but transferring ownership (the owner's alone). */
 const SHAREABLE: readonly ObjectAction[] = OBJECT_ACTIONS.filter((a) => a !== "handover");
 
+/** For someone callerMayRestrict refuses: who may. */
+const narrowersOnly = (target: ShareTarget) =>
+  `Only its owner${givenByOwners(target.object.type).length ? " and the project's owner" : ", an org Owner or Admin, or the project's Admins"} can take actions away on it, or give them back`;
+
+/** Why the caller may not change a share from `before` to `after`, or null: some actions only the owners give or take away. */
+function ownersChange(target: ShareTarget, before: readonly unknown[], after: readonly unknown[]): string | null {
+  if (can(target, "handover")) return null;
+  return givenByOwners(target.object.type).some((a) => before.includes(a) !== after.includes(a)) ? "Only its owner and the project's owner can change that" : null;
+}
+
 /**
- * The actions a share request gives, ticked one by one. Refused without View, with an
- * action the sharer lacks, or with more than View for someone who does not use the platform.
+ * The actions a share request gives, ticked one by one; `before`: what the share gives now.
+ * Refused without View, with an action the sharer lacks, with more than View for someone who
+ * does not use the platform, or with what was taken from their role, unless the sharer may give that back.
  */
 async function chosenActions(
-  db: any,
+  c: any,
   target: ShareTarget,
   principal: { type: string; id: string },
-  body: { actions?: unknown }
+  body: { actions?: unknown },
+  before: readonly string[] = []
 ): Promise<{ ok: true; actions: ObjectAction[] } | { ok: false; error: string }> {
+  const db: Database = c.get("db");
   if (!Array.isArray(body.actions)) return { ok: false, error: 'Give the actions to share, e.g. ["view", "edit"]' };
-  const checked = checkedShareActions(body.actions, target.actions);
+  const refused = ownersChange(target, before, body.actions);
+  if (refused) return { ok: false, error: refused };
+  // What only the owners give is unchanged by now, so anyone else may keep it as it is.
+  const checked = checkedShareActions(body.actions, [...target.actions, ...givenByOwners(target.object.type)]);
   if (!checked.ok) return checked;
   if (checked.actions.some((a) => a !== "view") && !(await usesPlatform(db, principal.type, principal.id))) {
     return { ok: false, error: "Only View can be given to someone who does not use the platform" };
@@ -177,6 +213,12 @@ async function chosenActions(
   // like, anything but delete and hand over; on a project, within the person's role.
   const ceiling = await shareCeiling(db, target, principal);
   if (!ceiling) return { ok: false, error: "They aren't in this project: add them to it first" };
+  const givenBack = checked.actions.filter((a) => ceiling.takenFromRole.includes(a) && !before.includes(a));
+  if (givenBack.length && !(await callerMayRestrict(c, target))) {
+    return { ok: false, error: `Their role can't ${givenBack.join(", ")} here. ${narrowersOnly(target)}` };
+  }
+  // Nor hand on, person by person, what was taken from the sharer's own role.
+  if (givenBack.length && (await onOwnRole(c, target)).some((r) => givenBack.some((a) => a === r.action))) return { ok: false, error: OWN_ROLE };
   const beyond = checked.actions.filter((a) => !ceiling.actions.includes(a));
   return beyond.length ? { ok: false, error: beyondCeiling(target.object.type, principal.type, beyond, ceiling.roleName) } : checked;
 }
@@ -215,9 +257,10 @@ export function shareRoutes(router: Hono<any>, path: string, resolve: (c: any) =
     const db = c.get("db");
     return c.json({
       ...(await sharingOf(db, target.object)),
-      // For the Permissions panel: what you can give (only what you hold), whether you may take
-      // actions away, and whether it's available to everyone.
+      // For the Permissions panel: what you can give (only what you hold), what only the owners
+      // give, whether you may take actions away, and whether it's available to everyone.
       myActions: target.actions,
+      givenByOwners: givenByOwners(target.object.type),
       mayRestrict: await callerMayRestrict(c, target),
       everyone: await openToEveryone(db, target),
     });
@@ -241,7 +284,7 @@ export function shareRoutes(router: Hono<any>, path: string, resolve: (c: any) =
       return c.json({ error: "principalType must be user, role or org" }, 400);
     }
     if (!UUID_RE.test(principalId)) return c.json({ error: "principalId must be a valid UUID" }, 400);
-    const chosen = await chosenActions(db, target, { type: principalType, id: principalId }, body);
+    const chosen = await chosenActions(c, target, { type: principalType, id: principalId }, body);
     if (!chosen.ok) return c.json({ error: chosen.error }, 400);
 
     const denied = await denyPrincipal(c, principalType, principalId, target.orgId, target.projectId);
@@ -274,7 +317,7 @@ export function shareRoutes(router: Hono<any>, path: string, resolve: (c: any) =
     const [before] = await db.select().from(objectGrants).where(where).limit(1);
     if (!before) return c.json({ error: "Grant not found" }, 404);
     const principal = { type: before.principalType, id: before.principalId };
-    const chosen = await chosenActions(db, checked.target, principal, body);
+    const chosen = await chosenActions(c, checked.target, principal, body, before.actions);
     if (!chosen.ok) return c.json({ error: chosen.error }, 400);
     const [updated] = await db.update(objectGrants).set({ actions: chosen.actions }).where(where).returning();
     if (!sameActions(before.actions, chosen.actions)) {
@@ -289,8 +332,15 @@ export function shareRoutes(router: Hono<any>, path: string, resolve: (c: any) =
     const grantId = c.req.param("grantId");
     if (!UUID_RE.test(grantId)) return c.json({ error: "Grant not found" }, 404);
 
-    const where = and(eq(objectGrants.id, grantId), eq(objectGrants.objectId, checked.target.object.id));
-    if (!(await stopSharing(c, checked.target, where))) return c.json({ error: "Grant not found" }, 404);
+    const db: Database = c.get("db");
+    const [grant] = await db.select().from(objectGrants)
+      .where(and(eq(objectGrants.id, grantId), eq(objectGrants.objectId, checked.target.object.id))).limit(1);
+    if (!grant) return c.json({ error: "Grant not found" }, 404);
+    const refused = ownersChange(checked.target, grant.actions, []);
+    if (refused) return c.json({ error: refused }, 403);
+    // Restrictions stay: they narrow what the role gives, not the share.
+    await db.delete(objectGrants).where(eq(objectGrants.id, grant.id));
+    await logGrant(c, checked.target, "grant.removed", grant, grant.actions, null);
     return c.json({ message: "No longer shared" });
   });
 }
@@ -311,19 +361,6 @@ async function orgRolesOf(db: Database, ids: (string | null)[]): Promise<Map<str
 /** Whether an Owner made a deny rule; one whose maker is gone counts as the Owner's, so it stays protected. */
 const byOwner = (roleOf: Map<string, string>, createdBy: string | null) =>
   !createdBy || hasFixedPower(roleOf.get(createdBy), "manageRoles");
-
-/**
- * Removes one share and logs it. Restrictions stay: they narrow what the role
- * gives, not the share. Null when there is no such share.
- */
-async function stopSharing(c: any, target: ShareTarget, where: SQL | undefined) {
-  const db: Database = c.get("db");
-  const [grant] = await db.select().from(objectGrants).where(where).limit(1);
-  if (!grant) return null;
-  await db.delete(objectGrants).where(eq(objectGrants.id, grant.id));
-  await logGrant(c, target, "grant.removed", grant, grant.actions, null);
-  return grant;
-}
 
 /**
  * Deny rules on one object. Each takes one action away from a person, a role or
@@ -352,8 +389,6 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
     return refused ? { ok: false, response: refused } : { ok: true, target, isOwner };
   }
 
-  /** Only its owner, an org Owner/Admin or the project's Admins add or remove a restriction; a sharer may only read them. */
-  const OWNER_ONLY = "Only its owner, an org Owner or Admin, or the project's Admins can take actions away on it";
   const SELF = "You can't change your own access";
 
   router.get(path, async (c) => {
@@ -362,7 +397,8 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
     const db: Database = c.get("db");
     const rows = await db.select().from(objectDenials).where(eq(objectDenials.objectId, result.target.object.id));
     const roleOf = await orgRolesOf(db, rows.map((r) => r.createdBy));
-    return c.json(rows.map((r) => ({ ...r, byOwner: byOwner(roleOf, r.createdBy) })));
+    const own = await onOwnRole(c, result.target);
+    return c.json(rows.map((r) => ({ ...r, byOwner: byOwner(roleOf, r.createdBy), onYourRole: own.some((o) => o.id === r.id) })));
   });
 
   router.post(path, async (c) => {
@@ -383,9 +419,7 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
     }
     // Nor the project's owner, on anything in their project: they can do anything there (1 Dec).
     if (principalType === "user" && isOwnedType(result.target.object.type)) {
-      const [project] = await c.get("db").select({ ownerId: objects.ownerId }).from(objects)
-        .where(and(eq(objects.type, "project"), eq(objects.refId, result.target.projectId))).limit(1);
-      if (project?.ownerId === principalId) return c.json({ error: "Cannot restrict the project's owner: they can do anything in their project" }, 403);
+      if ((await projectOwnerOf(c.get("db"), result.target.projectId)) === principalId) return c.json({ error: "Cannot restrict the project's owner: they can do anything in their project" }, 403);
     }
     // Nobody changes their own access.
     if (principalType === "user" && principalId === c.get("userId")) {
@@ -393,8 +427,8 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
       return c.json({ error: SELF }, 403);
     }
     if (!result.isOwner) {
-      await logRefusal(c, OWNER_ONLY, { type: "object", id: result.target.object.id });
-      return c.json({ error: OWNER_ONLY }, 403);
+      await logRefusal(c, narrowersOnly(result.target), { type: "object", id: result.target.object.id });
+      return c.json({ error: narrowersOnly(result.target) }, 403);
     }
     const [row] = await c.get("db").insert(objectDenials).values({
       objectId: result.target.object.id, principalType, principalId,
@@ -421,8 +455,13 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
       return c.json({ error: SELF }, 403);
     }
     if (!result.isOwner) {
-      await logRefusal(c, OWNER_ONLY, { type: "object", id: result.target.object.id });
-      return c.json({ error: OWNER_ONLY }, 403);
+      await logRefusal(c, narrowersOnly(result.target), { type: "object", id: result.target.object.id });
+      return c.json({ error: narrowersOnly(result.target) }, 403);
+    }
+    // Nor one on their own role.
+    if ((await onOwnRole(c, result.target)).some((r) => r.id === existing.id)) {
+      await logRefusal(c, OWN_ROLE, { type: "object", id: result.target.object.id });
+      return c.json({ error: OWN_ROLE }, 403);
     }
     const [row] = await c.get("db").delete(objectDenials).where(where).returning();
     if (!row) return c.json({ error: "Deny not found" }, 404);

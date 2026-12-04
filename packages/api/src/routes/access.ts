@@ -1,16 +1,19 @@
 import { Hono } from "hono";
 import { and, eq, inArray, isNull, ne } from "drizzle-orm";
-import { apps, concepts, graphNodes, objectGrants, objects, projects } from "../db/schema";
+import { apps, concepts, graphNodes, objectGrants, objects, projectPrograms, projects } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, projectPermissions } from "../middleware/auth";
 import {
-  GRAPH_OBJECT_TYPES, PROJECT_OBJECT, SOURCE_OBJECT, callerOf, ensureAppObjects, graphItemKey, graphItemsAccess,
-  can, projectAccess, sourceAccess, sourceLevels, sourceRef, type GraphObjectType,
+  APP_OBJECT_TYPES, GRAPH_OBJECT_TYPES, PROJECT_OBJECT, SOURCE_OBJECT, callerOf, ensureAppObjects, graphItemKey, graphItemsAccess,
+  can, loadProjectPermissions, projectAccess, signsIn, sourceAccess, sourceLevels, sourceRef, type GraphObjectType,
 } from "../lib/access";
 import { denialRoutes, refuseSdkChange, shareRoutes, withNames, type ShareTarget } from "./permissions";
-import { accessList, appItem, defaultAppOf, graphItem, personAccess, projectItem, sourceItem } from "../lib/access-list";
+import { accessList, appItem, defaultAppOf, graphItem, personAccess, programItem, projectItem, sourceItem, type ListItem } from "../lib/access-list";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
 import { isBuiltIn } from "../lib/graph/store";
+import { programsAccess } from "../lib/programs/access";
+import { projectsOwnedBy } from "../lib/project-roles";
+import { projectAllowed } from "../lib/project-scope";
 
 /**
  * Access to a project and to its data sources. Mounted at /projects.
@@ -26,7 +29,7 @@ import { isBuiltIn } from "../lib/graph/store";
  */
 const accessRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 // Only these paths: other routers serve the rest of /projects/:projectId/….
-for (const path of ["/:projectId/grants", "/:projectId/grants/*", "/:projectId/denials", "/:projectId/denials/*", "/:projectId/sources/*", "/:projectId/graph-items/*", "/:projectId/access", "/:projectId/access/*", "/:projectId/my-access"]) {
+for (const path of ["/:projectId/grants", "/:projectId/grants/*", "/:projectId/denials", "/:projectId/denials/*", "/:projectId/sources/*", "/:projectId/access", "/:projectId/access/*", "/:projectId/my-access"]) {
   accessRouter.use(path, authMiddleware);
 }
 
@@ -87,9 +90,7 @@ accessRouter.get("/:projectId/sources/:sourceId/access-list", async (c) => {
   return c.json({ people: await accessList(c.get("db"), access, (projectObject) => sourceItem(access, projectObject)) });
 });
 
-// ═══ A domain or concept (1 Dec): shared, restricted and listed like a dashboard ═══
-
-const GRAPH_ITEM = "/:projectId/graph-items/:kind/:itemId";
+// ═══ A domain, concept or program: shared, restricted and listed like a dashboard ═══
 
 /** A live domain or concept of the project with the caller's actions on it; null when there's none. */
 async function graphItemTarget(c: any): Promise<(ShareTarget & { builtIn: boolean }) | null> {
@@ -110,32 +111,60 @@ async function graphItemTarget(c: any): Promise<(ShareTarget & { builtIn: boolea
   return access ? { ...access, orgId: row.orgId, projectId } : null;
 }
 
-const NO_ITEM = "Domain or concept not found";
+/**
+ * Everything the Permissions panel needs for one kind of item, under `path`: its shares (grants),
+ * its restrictions (denials), and everyone in the project with what they can do on it
+ * (access-list). A new kind needs only this, with how to find one (null: there's none for the
+ * caller) and its rule (lib/access-list.ts).
+ */
+function itemRoutes<T extends ShareTarget>(path: string, notFound: string, find: (c: any) => Promise<T | null>, listItem: (target: T) => ListItem) {
+  for (const p of ["grants", "grants/*", "denials", "denials/*", "access-list"]) accessRouter.use(`${path}/${p}`, authMiddleware);
 
-shareRoutes(accessRouter, `${GRAPH_ITEM}/grants`, async (c) => {
-  const refused = refuseSdkChange(c);
-  if (refused) return { ok: false, response: refused };
-  const target = await graphItemTarget(c);
-  if (!target) return { ok: false, response: c.json({ error: NO_ITEM }, 404) };
-  if (!can(target, "share")) {
-    await logRefusal(c, "needs share on this item", { type: "object", id: target.object.id });
-    return { ok: false, response: c.json({ error: DENIED }, 403) };
-  }
-  return { ok: true, target };
-});
+  shareRoutes(accessRouter, `${path}/grants`, async (c) => {
+    const refused = refuseSdkChange(c);
+    if (refused) return { ok: false, response: refused };
+    const target = await find(c);
+    if (!target) return { ok: false, response: c.json({ error: notFound }, 404) };
+    if (!can(target, "share")) {
+      await logRefusal(c, "needs share on this item", { type: "object", id: target.object.id });
+      return { ok: false, response: c.json({ error: DENIED }, 403) };
+    }
+    return { ok: true, target };
+  });
 
-denialRoutes(accessRouter, `${GRAPH_ITEM}/denials`, async (c) => {
-  const target = await graphItemTarget(c);
-  return target ? { ok: true, target } : { ok: false, response: c.json({ error: NO_ITEM }, 404) };
-});
+  denialRoutes(accessRouter, `${path}/denials`, async (c) => {
+    const target = await find(c);
+    return target ? { ok: true, target } : { ok: false, response: c.json({ error: notFound }, 404) };
+  });
 
-/** GET …/graph-items/:kind/:itemId/access-list: everyone in the project, with what they can do on it. Needs share. */
-accessRouter.get(`${GRAPH_ITEM}/access-list`, async (c) => {
-  const target = await graphItemTarget(c);
-  if (!target) return c.json({ error: NO_ITEM }, 404);
-  if (!can(target, "share")) return c.json({ error: DENIED }, 403);
-  return c.json({ people: await accessList(c.get("db"), target, () => graphItem(target)) });
-});
+  accessRouter.get(`${path}/access-list`, async (c) => {
+    const target = await find(c);
+    if (!target) return c.json({ error: notFound }, 404);
+    if (!can(target, "share")) return c.json({ error: DENIED }, 403);
+    return c.json({ people: await accessList(c.get("db"), target, () => listItem(target)) });
+  });
+}
+
+itemRoutes("/:projectId/graph-items/:kind/:itemId", "Domain or concept not found", graphItemTarget, graphItem);
+
+/** A program with an owner, and the caller's actions on it; null when there's none they can see. */
+async function programTarget(c: any): Promise<ShareTarget | null> {
+  const { projectId, name } = c.req.param();
+  const db = c.get("db");
+  const caller = callerOf(c);
+  if (!(await projectAllowed(db, caller, projectId))) return null;
+  const [builds, owned] = await Promise.all([
+    db.select({ name: projectPrograms.name, publishedAt: projectPrograms.publishedAt }).from(projectPrograms)
+      .where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, name))),
+    projectsOwnedBy(db, caller.userId, [projectId]),
+    loadProjectPermissions(db, caller, [projectId]),
+  ]);
+  const who = signsIn(caller) ? { ...caller, ownsProjects: owned } : caller;
+  const { object, actions } = (await programsAccess(db, who, projectId, builds, name))(name);
+  return object && object.orgId === caller.orgId && actions.includes("view") ? { object, orgId: object.orgId, projectId, actions: [...actions] } : null;
+}
+
+itemRoutes("/:projectId/programs/:name", "Program not found", programTarget, programItem);
 
 denialRoutes(accessRouter, "/:projectId/denials", async (c) => {
   const access = await projectAccess(c.get("db"), callerOf(c), c.req.param("projectId"));
@@ -182,7 +211,8 @@ accessRouter.get("/:projectId/access", async (c) => {
   const named = await withNames(db, grants);
   const grantsOf = (objectId: string) => named.filter((g, i) => grants[i].objectId === objectId);
 
-  const appIds = inside.filter((o) => o.type !== SOURCE_OBJECT).map((o) => o.refId);
+  // Only an app's ref is an id in `apps`.
+  const appIds = inside.filter((o) => (APP_OBJECT_TYPES as readonly string[]).includes(o.type)).map((o) => o.refId);
   const appNames = new Map(
     appIds.length ? (await db.select({ id: apps.id, name: apps.name }).from(apps).where(inArray(apps.id, appIds))).map((a) => [a.id, a.name]) : []
   );

@@ -252,10 +252,10 @@ async function applyAllProjectsRole(
 }
 
 /**
- * Everything a member owns (apps, projects and data sources), with each one's
+ * Everything a member owns (apps, projects, data sources, programs…), with each one's
  * name, so whoever deactivates them can see what will be handed over. An app's
- * name is in apps, a project's in projects; a data source's is the id after
- * "<projectId>:" in its ref (sources live in the engine, not here).
+ * name is in apps, a project's in projects; a data source's or program's is what
+ * follows "<projectId>:" in its ref.
  */
 async function ownedBy(db: Database, userId: string) {
   return db
@@ -264,7 +264,7 @@ async function ownedBy(db: Database, userId: string) {
       type: objects.type,
       refId: objects.refId,
       projectId: objects.projectId,
-      name: sql<string | null>`coalesce(${apps.name}, ${projects.name}, case when ${objects.type} = 'source' then split_part(${objects.refId}, ':', 2) end)`,
+      name: sql<string | null>`coalesce(${apps.name}, ${projects.name}, case when ${objects.type} in ('source', 'program') then split_part(${objects.refId}, ':', 2) end)`,
       status: objects.status,
     })
     .from(objects)

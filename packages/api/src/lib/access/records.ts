@@ -6,7 +6,7 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { objectDenials, objectGrants, objects, projects } from "../../db/schema";
 import type { Database } from "../../db";
 import { isObjectAction, type ObjectAction } from "../object-policy";
-import { APP_OBJECT_TYPES, GRAPH_OBJECT_TYPES, PROJECT_OBJECT, type AppRow, type Caller, type GraphObjectType, type ObjectRow } from "./rules";
+import { APP_OBJECT_TYPES, GRAPH_OBJECT_TYPES, PROJECT_OBJECT, takenFrom, type AppRow, type Caller, type GraphObjectType, type ObjectRow } from "./rules";
 
 // ── Object rows ────────────────────────────────────────────────────────────────
 
@@ -134,6 +134,13 @@ function principalsOf(caller: Caller, t: typeof objectGrants | typeof objectDeni
       WHERE u.id = ${caller.userId} AND u.project_scope <> 'selected' AND NOT EXISTS (
         SELECT 1 FROM project_members pm WHERE pm.user_id = u.id AND pm.project_id = o.project_id AND pm.role_id IS NOT NULL))`
   ));
+  // An org Admin is an Admin in every project, so what's set for that role is for them too (not for the org Owner).
+  if (caller.orgRole === "admin") {
+    principals.push(and(
+      eq(t.principalType, "role"),
+      sql`${t.principalId} IN (SELECT r.id FROM roles r WHERE r.key = 'project_admin' AND r.is_system AND r.org_id IS NULL)`
+    ));
+  }
   if (caller.orgId) principals.push(and(eq(t.principalType, "org"), eq(t.principalId, caller.orgId)));
   return or(...principals)!;
 }
@@ -152,14 +159,23 @@ export async function grantActionsFor(db: Database, caller: Caller, objectIds: s
 
 /** The actions restrictions take from the caller, per object (on the object or its project). */
 export async function deniedActionsFor(db: Database, caller: Caller, objectIds: string[]): Promise<Map<string, ObjectAction[]>> {
-  const out = new Map<string, ObjectAction[]>();
-  if (!objectIds.length) return out;
-  const rows = await db.select({ objectId: objectDenials.objectId, action: objectDenials.action }).from(objectDenials)
-    .where(and(inArray(objectDenials.objectId, objectIds), principalsOf(caller, objectDenials)));
-  for (const row of rows) {
-    if (isObjectAction(row.action)) out.set(row.objectId, [...(out.get(row.objectId) ?? []), row.action]);
-  }
-  return out;
+  if (!objectIds.length) return new Map();
+  const rows = await db.select({ objectId: objectDenials.objectId, principalType: objectDenials.principalType, action: objectDenials.action })
+    .from(objectDenials).where(and(inArray(objectDenials.objectId, objectIds), principalsOf(caller, objectDenials)));
+  const onRole = rows.filter((r) => r.principalType !== "user").map((r) => r.objectId);
+  const own = onRole.length
+    ? await db.select({ objectId: objectGrants.objectId, actions: objectGrants.actions }).from(objectGrants)
+        .where(and(inArray(objectGrants.objectId, onRole), eq(objectGrants.principalType, "user"), eq(objectGrants.principalId, caller.userId)))
+    : [];
+  const ownOn = new Map(own.map((g) => [g.objectId, g.actions]));
+  return new Map(rows.map(({ objectId }) => [objectId, takenFrom(rows.filter((r) => r.objectId === objectId), ownOn.get(objectId) ?? [])]));
+}
+
+/** The restrictions on an object that reach the caller through a role of theirs (or everyone), not by name. */
+export async function roleRestrictionsOn(db: Database, caller: Caller, objectId: string): Promise<{ id: string; action: string }[]> {
+  const rows = await db.select({ id: objectDenials.id, principalType: objectDenials.principalType, action: objectDenials.action })
+    .from(objectDenials).where(and(eq(objectDenials.objectId, objectId), principalsOf(caller, objectDenials)));
+  return rows.filter((r) => r.principalType !== "user");
 }
 
 /**

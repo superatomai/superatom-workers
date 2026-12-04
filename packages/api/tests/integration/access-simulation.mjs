@@ -16,7 +16,10 @@
  *   node tests/integration/access-simulation.mjs
  *
  * Run it against a local or development API only: it creates and removes users.
+ * SIM_PROGRAMS=1 also checks programs. Only on a throwaway database: a program can't be deleted yet, so one stays behind.
  */
+import { createHash } from "node:crypto";
+
 const API = process.env.SIM_API ?? "http://127.0.0.1:8787";
 const { SIM_ORG_SLUG: SLUG, SIM_OWNER_EMAIL, SIM_OWNER_PASSWORD, SIM_PROJECT_A: A, SIM_PROJECT_B: B } = process.env;
 if (!SLUG || !SIM_OWNER_EMAIL || !SIM_OWNER_PASSWORD || !A || !B) {
@@ -399,6 +402,30 @@ await attack(
   async () => !(await actionsOnApp(W, analyst.token)).includes("edit"),
   { allowed: true, note: "the restriction stays, whatever is shared or unshared" }
 );
+// Nobody lifts a restriction on their own role: someone above them does.
+const ADMINS = roleIdOf("project_admin"), VIEWERS = roleIdOf("project_viewer");
+const lift = async (roleId, token) => call("DELETE", `/apps/${W}/denials/${(await ruleOn(W, roleId, "disable"))?.id}`, token);
+const giveOnW = (userId, actions, token) => call("POST", `/apps/${W}/grants`, token, { principalType: "user", principalId: userId, actions });
+const anotherAdmin = await newUser("otheradmin", analystRole.key, viewerEverywhere);
+await setRoleIn(A, anotherAdmin.id, ADMINS);
+await attack("Its owner", "takes disable away from the project's Admin role on it", () => denyOn(W, curator.token, "role", ADMINS, "disable"), (r) => r.s === 201, { allowed: true });
+await attack("A project Admin", "lifts the restriction on their own role", () => lift(ADMINS, analyst.token), refused);
+await attack("Its owner", "lets that Admin disable it, by name", () => giveOnW(analyst.id, ["view", "disable"], curator.token), (r) => r.s === 201, { allowed: true });
+await attack("That Admin (may disable it now)", "lifts the restriction on their role", () => lift(ADMINS, analyst.token), refused);
+await attack("That Admin", "hands disable on to another Admin by name", () => giveOnW(anotherAdmin.id, ["view", "disable"], analyst.token), refused);
+await attack("That Admin", "takes disable away from the Viewer role, and gives it back (not their own role)",
+  async () => { await denyOn(W, analyst.token, "role", VIEWERS, "disable"); return lift(VIEWERS, analyst.token); }, (r) => r.s === 200, { allowed: true });
+// An org Admin is an Admin in every project: the restriction is on them too.
+const seenOnW = async (userId) => (await call("GET", `/apps/${W}/access-list`, owner.token)).b.people.find((p) => p.userId === userId)?.actions ?? [];
+await attack("An org Admin", "disables it (taken from the project's Admin role)", () => call("PUT", `/apps/${W}/status`, admin1.token, { status: "disabled" }), refused);
+await attack("The panel", "says the same of that org Admin", () => seenOnW(admin1.id), (a) => a.includes("edit") && !a.includes("disable"), { allowed: true, note: "edit, not disable" });
+await attack("An org Admin", "lifts the restriction on the project's Admin role", () => lift(ADMINS, admin1.token), refused);
+await attack("The org Owner", "still has disable on it", () => actionsOnApp(W, owner.token), (a) => a.includes("disable"), { allowed: true, note: "not restricted" });
+await attack("The org Owner", "lifts the restriction on the project's Admin role", () => lift(ADMINS, owner.token), (r) => r.s === 200, { allowed: true });
+await attack("That org Admin", "has disable again", () => actionsOnApp(W, admin1.token), (a) => a.includes("disable"), { allowed: true, note: "back" });
+await denyOn(W, curator.token, "role", ADMINS, "disable");
+await attack("Its owner (an Admin there too)", "lifts it on their own dashboard", () => lift(ADMINS, curator.token), (r) => r.s === 200, { allowed: true });
+await unshare(W, analyst.id, curator.token);
 await setRoleIn(A, curator.id, roleIdOf("project_viewer"));
 await setRoleIn(A, analyst.id, roleIdOf("project_viewer"));
 
@@ -628,7 +655,17 @@ await attack(
   () => call("GET", `/apps/${S}`, outsider.token),
   refused
 );
-// The curator is a project Viewer too: lift the restriction so their own share counts again below.
+// The person comes before their role: what's shared with them by name stays, and only those who may lift a restriction give it.
+await attack("The curator (a Viewer too, but it's shared with them by name)", "keeps what they were given", () => actionsOn(S, curator.token),
+  (a) => a.includes("view") && a.includes("edit"), { allowed: true, note: "view and edit" });
+await attack("The curator (may share, but not restrict)", "gives the analyst back what was taken from their role", () => share("user", analyst.id, ["view", "edit"], curator.token), refused);
+await attack("The owner", "gives it to the analyst by name", () => share("user", analyst.id, ["view", "edit"]), (r) => r.s === 201, { allowed: true });
+await attack("The analyst", "has it, though their role doesn't", () => actionsOn(S, analyst.token), (a) => a.includes("view") && a.includes("edit"), { allowed: true, note: "view and edit" });
+await attack("The owner", "takes edit away from the analyst by name", () => denyOn(S, owner.token, "user", analyst.id, "edit"), (r) => r.s === 201, { allowed: true });
+await attack("The analyst", "still edits it", () => call("PUT", `/apps/${S}`, analyst.token, { description: "changed" }), refused);
+await call("DELETE", `/apps/${S}/denials/${(await ruleOn(S, analyst.id, "edit"))?.id}`, owner.token);
+await unshare(S, analyst.id);
+await attack("The analyst, no longer given it by name", "opens it", () => call("GET", `/apps/${S}`, analyst.token), refused);
 const viewersRule = await ruleOn(S, roleIdOf("project_viewer"), "view");
 await attack("The Owner", "gives view back to the project's Viewer role", () => call("DELETE", `/apps/${S}/denials/${viewersRule?.id}`, owner.token), (r) => r.s === 200, { allowed: true });
 
@@ -641,9 +678,9 @@ await attack(
   (people) => {
     const me = people[0];
     const curatorRow = people.find((p) => p.userId === curator.id);
-    return me?.userId === owner.id && me.via === "owner" && curatorRow?.via === "share" && curatorRow.actions.includes("edit") && !curatorRow.actions.includes("delete");
+    return me?.userId === owner.id && me.via === "owner" && curatorRow?.via === "role" && curatorRow.shared?.includes("share") && curatorRow.actions.includes("edit") && !curatorRow.actions.includes("delete");
   },
-  { allowed: true, note: "owner first; the curator via the owner's share: edit, no delete" }
+  { allowed: true, note: "owner first; the curator via the Viewer role it's shared with, and the owner's own share: edit, no delete" }
 );
 await attack(
   "The Permissions panel",
@@ -861,6 +898,65 @@ await attack("The Owner", "deletes their domain and concept",
     return { s: d.s === 200 && c.s === 200 ? 200 : `${d.s}/${c.s}` };
   },
   (r) => r.s === 200, { allowed: true });
+
+if (process.env.SIM_PROGRAMS) {
+  console.log("\nPrograms: private to whoever uploads them until published; only their owner and the project's owner give Publish");
+  // The curator uploads it, through a role of the project's own; the analyst gets nothing from a role; the project editor is a project Admin.
+  const uploaders = (await tryProjectRole(A, "Uploaders", ["project.view", "program.view", "program.publish"])).b;
+  const helpers = (await tryProjectRole(A, "Helpers", ["project.view", "program.view"])).b;
+  await setRoleIn(A, curator.id, uploaders.id);
+  await setRoleIn(A, analyst.id, helpers.id);
+  await setRoleIn(A, projectEditor.id, roleIdOf("project_admin"));
+  const P = `/projects/${A}/programs`;
+  const name = `sim-${stamp}`;
+  const archive = `archive of ${name}`;
+  const register = (version, token) => call("POST", `${P}/register`, token, {
+    name, version, hash: createHash("sha256").update(archive).digest("hex"), bytes: archive.length, manifest: { name, version, server: {} },
+  });
+  const build = (await register("1.0.0", curator.token)).b;
+  const uploaded = await fetch(`${API}${P}/${build?.id}/archive`, { method: "PUT", headers: { Authorization: `Bearer ${current(curator.token)}` }, body: archive });
+  await attack("Someone whose role uploads programs", "uploads one", async () => ({ s: uploaded.status }), (r) => r.s === 201, { allowed: true });
+
+  const seenBy = async (token) => (await call("GET", P, token)).b?.programs?.find((p) => p.name === name)?.actions ?? [];
+  const publish = (token, what = "publish") => call("POST", `${P}/${build.id}/${what}`, token, {});
+  const giveOn = (token, principalType, principalId, actions) => call("POST", `${P}/${name}/grants`, token, { principalType, principalId, actions });
+  const grantOf = async (id) => (await call("GET", `${P}/${name}/grants`, curator.token)).b?.grants?.find((g) => g.principalId === id)?.id;
+  const restrict = (token, principalId, action) => call("POST", `${P}/${name}/denials`, token, { principalType: "user", principalId, action });
+
+  for (const [who, p] of [["A project Admin", projectEditor], ["An org Admin", admin1], ["Someone else in the project", analyst]]) {
+    await attack(who, "sees it while it's private", () => seenBy(p.token), (a) => a.length === 0, { note: "not there" });
+    await attack(who, "publishes it", () => publish(p.token), refused);
+    await attack(who, "opens its permissions", () => call("GET", `${P}/${name}/grants`, p.token), refused);
+  }
+  await attack("The project's owner", "sees it while it's private", () => seenBy(owner.token), (a) => a.includes("edit") && a.includes("handover"), { allowed: true, note: "everything" });
+  await attack("Its owner", "publishes it", () => publish(curator.token), (r) => r.s === 200, { allowed: true });
+  await attack("Someone else in the project", "sees it once published (and only uses it)", () => seenBy(analyst.token), (a) => a.join() === "view", { allowed: true, note: "view" });
+  await attack("A project Admin", "unpublishes it", () => publish(projectEditor.token, "unpublish"), refused);
+  await attack("A project Admin", "uploads a new version of it", () => register("1.1.0", projectEditor.token), refused);
+
+  await attack("A project Admin", "lets a role publish it", () => giveOn(projectEditor.token, "role", helpers.id, ["view", "edit"]), refused);
+  await attack("A project Admin", "lets a person publish it", () => giveOn(projectEditor.token, "user", analyst.id, ["view", "edit"]), refused);
+  await attack("A project Admin", "lets a role change users' access", () => giveOn(projectEditor.token, "role", helpers.id, ["view", "share"]), (r) => r.s === 201, { allowed: true });
+  await attack("Someone with that role", "can change users' access, not publish", () => seenBy(analyst.token), (a) => a.includes("share") && !a.includes("edit"), { allowed: true, note: "view and share" });
+  await attack("Someone with that role", "lets themselves publish it", () => giveOn(analyst.token, "user", analyst.id, ["view", "edit"]), refused);
+  const helpersGrant = await grantOf(helpers.id);
+  await attack("Its owner", "lets that role publish it too", () => call("PUT", `${P}/${name}/grants/${helpersGrant}`, curator.token, { actions: ["view", "edit", "share"] }), (r) => r.s === 200, { allowed: true });
+  await attack("Someone with that role", "unpublishes it", () => publish(analyst.token, "unpublish"), (r) => r.s === 200, { allowed: true });
+  await attack("Someone with that role", "publishes it again", () => publish(analyst.token), (r) => r.s === 200, { allowed: true });
+  await attack("A project Admin", "stops that role publishing", () => call("PUT", `${P}/${name}/grants/${helpersGrant}`, projectEditor.token, { actions: ["view", "share"] }), refused);
+  await attack("A project Admin", "removes that role's permissions", () => call("DELETE", `${P}/${name}/grants/${helpersGrant}`, projectEditor.token), refused);
+
+  await attack("A project Admin", "takes Publish away from one person", () => restrict(projectEditor.token, analyst.id, "edit"), refused);
+  await attack("Its owner", "takes Publish away from one person, though their role has it", () => restrict(curator.token, analyst.id, "edit"), (r) => r.s === 201, { allowed: true });
+  await attack("That person", "publishes it", () => publish(analyst.token), refused);
+  await attack("Its owner", "stops a project Admin changing users' access", () => restrict(curator.token, projectEditor.id, "share"), (r) => r.s === 201, { allowed: true });
+  await attack("That project Admin", "opens its permissions", () => call("GET", `${P}/${name}/grants`, projectEditor.token), refused);
+  await attack("Its owner", "takes anything away from the project's owner", () => restrict(curator.token, owner.id, "edit"), refused);
+  await attack("Its owner", "lets someone who can't sign in publish it", () => giveOn(curator.token, "user", member.id, ["view", "edit"]), refused);
+  await attack("Someone outside the project", "opens its permissions", () => call("GET", `${P}/${name}/grants`, outsider.token), refused);
+  await publish(curator.token, "unpublish");
+  for (const p of [curator, analyst, projectEditor]) await setRoleIn(A, p.id, roleIdOf("project_viewer"));
+}
 
 // ── Cleanup ─────────────────────────────────────────────────────────────────
 // The test data source's access record (its shares and restrictions go with it).

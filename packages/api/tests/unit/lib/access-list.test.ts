@@ -30,8 +30,10 @@ const person = (over: Partial<PersonInput>): PersonInput => ({
   ownsProject: false,
   onItem: on(),
   onProject: on(),
+  sharedWithRole: [],
   shared: null,
   taken: [],
+  takenFromRole: [],
   ...over,
 });
 const entry = (over: Partial<PersonInput>, item = app) => accessEntryFor(person(over), item);
@@ -75,6 +77,14 @@ describe("accessEntryFor: one person's row in an item's Access panel", () => {
     const e = entry({ projectRole: role("project_viewer", "Viewer"), onItem: on(["view", "edit"]), shared: ["view", "edit"] });
     assert.equal(e.via, "share");
     assert.deepEqual(e.actions, ["view", "edit"]);
+  });
+
+  it("shared with their role: theirs through the role, not a share of their own; a restriction takes it from them alone", () => {
+    const viaRole = { projectRole: role("analysts", "Analysts"), sharedWithRole: ["view", "edit"] as ObjectAction[] };
+    const e = entry({ ...viaRole, onItem: on(["view", "edit"]) });
+    assert.deepEqual([e.via, e.roleName, e.base, e.shared], ["role", "Analysts", ["view", "edit"], null]);
+    const less = entry({ ...viaRole, onItem: on(["view", "edit"], ["edit"]), taken: ["edit"] });
+    assert.deepEqual([less.base, less.actions], [["view", "edit"], ["view"]]);
   });
 
   it("in the project with no role and no share: listed, can't open it (via none)", () => {

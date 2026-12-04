@@ -137,6 +137,13 @@ export function effectiveProjectRoleId(projectRoleId: string | null, projectScop
   return projectRoleId ?? (projectScope !== "selected" ? allProjectsRoleId : null);
 }
 
+/** The built-in Admin role of every project. */
+export async function projectAdminRoleId(db: Database): Promise<string | null> {
+  const [role] = await db.select({ id: roles.id }).from(roles)
+    .where(and(eq(roles.key, "project_admin"), eq(roles.isSystem, true), isNull(roles.orgId))).limit(1);
+  return role?.id ?? null;
+}
+
 /**
  * How many active people hold each project role in one project, as they really
  * get it: org Owners and Admins and the project's own owner as its Admin,
@@ -144,7 +151,7 @@ export function effectiveProjectRoleId(projectRoleId: string | null, projectScop
  * sign in count (a role means nothing to anyone else). Keyed by role id.
  */
 export async function projectRoleHolders(db: Database, orgId: string, projectId: string): Promise<Map<string, number>> {
-  const [people, rows, owner, adminRole] = await Promise.all([
+  const [people, rows, owner, adminId] = await Promise.all([
     db.select({
       id: users.id, role: users.role, roleId: users.roleId, roleKey: roles.key, roleIsSystem: roles.isSystem,
       projectScope: users.projectScope, allProjectsRoleId: users.allProjectsRoleId,
@@ -154,7 +161,7 @@ export async function projectRoleHolders(db: Database, orgId: string, projectId:
       .where(and(eq(users.orgId, orgId), eq(users.isActive, true))),
     db.select({ userId: projectMembers.userId, roleId: projectMembers.roleId }).from(projectMembers).where(eq(projectMembers.projectId, projectId)),
     db.select({ ownerId: objects.ownerId }).from(objects).where(and(eq(objects.type, "project"), eq(objects.refId, projectId))).limit(1),
-    db.select({ id: roles.id }).from(roles).where(and(eq(roles.key, "project_admin"), eq(roles.isSystem, true), isNull(roles.orgId))).limit(1),
+    projectAdminRoleId(db),
   ]);
   // Custom org roles that let their holders sign in.
   const customIds = [...new Set(people.filter((p) => p.roleId && !p.roleIsSystem).map((p) => p.roleId!))];
@@ -167,7 +174,6 @@ export async function projectRoleHolders(db: Database, orgId: string, projectId:
 
   const rowOf = new Map(rows.map((r) => [r.userId, r.roleId]));
   const ownerId = owner[0]?.ownerId ?? null;
-  const adminId = adminRole[0]?.id ?? null;
   const counts = new Map<string, number>();
   for (const p of people) {
     const orgRole = orgRoleOf(p);
@@ -183,7 +189,7 @@ export async function projectRoleHolders(db: Database, orgId: string, projectId:
 }
 
 /** Which of `projectIds` this person owns (created, or was handed): they are Admin there. */
-async function projectsOwnedBy(db: Database, userId: string, projectIds: string[]): Promise<Set<string>> {
+export async function projectsOwnedBy(db: Database, userId: string, projectIds: string[]): Promise<Set<string>> {
   if (!projectIds.length) return new Set();
   const rows = await db.select({ projectId: objects.refId }).from(objects)
     .where(and(eq(objects.type, "project"), inArray(objects.refId, projectIds), eq(objects.ownerId, userId)));
