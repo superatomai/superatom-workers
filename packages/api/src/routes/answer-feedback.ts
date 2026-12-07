@@ -1,14 +1,17 @@
 import { Hono } from "hono";
-import { eq, and, sql } from "drizzle-orm";
-import { answerFeedback, chatAnalytics } from "../db/schema";
+import { eq, and, or, isNull, sql } from "drizzle-orm";
+import { answerFeedback, chatAnalytics, projects } from "../db/schema";
 import { resolutionUpdate } from "../lib/feedback-resolution";
 import type { Env, AppVariables } from "../types";
+import { engineFor, fromEngine } from "../lib/engine-auth";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const answerFeedbackRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 /**
  * POST /answer-feedback
- * Create or update answer feedback (server-to-server from backend, authenticated via service token)
+ * Create or update answer feedback (server-to-server from the project's engine, lib/engine-auth.ts)
  *
  * UPSERT behavior: Updates existing record if (userId, uiBlockId) matches.
  * Otherwise creates new record. Mirrors the local upsert key in
@@ -20,11 +23,7 @@ const answerFeedbackRouter = new Hono<{ Bindings: Env; Variables: AppVariables }
 answerFeedbackRouter.post("/", async (c) => {
   const db = c.get("db");
 
-  // Verify service token
-  const serviceToken = c.req.header("X-SA-Service-Token");
-  const expectedToken = c.env.SA_INTERNAL_SERVICE_TOKEN;
-
-  if (!serviceToken || serviceToken !== expectedToken) {
+  if (!fromEngine(c)) {
     return c.json({ error: "Unauthorized: invalid or missing service token" }, 401);
   }
 
@@ -44,6 +43,20 @@ answerFeedbackRouter.post("/", async (c) => {
     resolvedBy?: string | null;
     resolvedAt?: string | null;
   }>();
+
+  const engine = await engineFor(c, payload.projectId);
+  if (!engine?.ok) return c.json({ error: engine?.error ?? "Unauthorized" }, engine?.status ?? 401);
+
+  // An engine with its own key writes its own project's rows, under that project's organization: neither is taken from the request.
+  const own = engine.via === "key" ? payload.projectId! : null;
+  let orgId = payload.orgId || null;
+  if (engine.via === "key") {
+    // Older clients' project ids are not uuids and have no project row.
+    const [project] = UUID.test(payload.projectId!)
+      ? await db.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, payload.projectId!)).limit(1)
+      : [];
+    orgId = project?.orgId ?? engine.orgId;
+  }
 
   if (!payload.uiBlockId || !payload.userPrompt) {
     return c.json(
@@ -82,7 +95,7 @@ answerFeedbackRouter.post("/", async (c) => {
   const [inserted] = await db
     .insert(answerFeedback)
     .values({
-      orgId: payload.orgId || null,
+      orgId,
       projectId: payload.projectId || null,
       userId: payload.userId || null,
       threadId: payload.threadId || null,
@@ -108,8 +121,10 @@ answerFeedbackRouter.post("/", async (c) => {
            exist — the mirror's rows almost always do. */
         ...resolutionFields,
       } as any,
+      ...(own ? { setWhere: or(isNull(answerFeedback.projectId), eq(answerFeedback.projectId, own)) } : {}),
     })
     .returning();
+  if (!inserted) return c.json({ error: "Not permitted for this project" }, 403);
 
   // Mirror the verdict onto the event row so the analytics list/export can show
   // it without joining answer_feedback on every read. The event is found the same
@@ -125,6 +140,7 @@ answerFeedbackRouter.post("/", async (c) => {
             sql`${chatAnalytics.userId}::text = ${payload.userId}`,
             sql`${chatAnalytics.response}->>'id' = ${payload.uiBlockId}`,
             eq(chatAnalytics.type, "chat_agent"),
+            ...(own ? [eq(chatAnalytics.projectId, own)] : []),
           ),
         );
     } catch (err) {

@@ -24,6 +24,7 @@ import type { Env, AppVariables } from "../types";
 import { authMiddleware } from "../middleware/auth";
 import type { AppContext } from "../lib/project-access";
 import { checkObject, deleteObject, signObjectUrl } from "../lib/r2-objects";
+import { engineFor, fromEngine } from "../lib/engine-auth";
 
 const KEY_PREFIX = "agent-outputs/";
 
@@ -40,20 +41,14 @@ function sanitizeFileName(name: string): string {
 	return name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 200);
 }
 
-/** The backend's service token, on routes only the backend calls. */
-function hasServiceToken(c: AppContext): boolean {
-	const token = c.req.header("X-SA-Service-Token");
-	return Boolean(token) && token === c.env.SA_INTERNAL_SERVICE_TOKEN;
-}
-
 /**
  * POST /files/register
- * Auth: X-SA-Service-Token
+ * Auth: the project's engine (lib/engine-auth.ts)
  * Body: { projectId, userId, threadId, fileName, contentType?, fileSize }
  * Returns: { fileId, key, version, uploadUrl, expiresIn }
  */
 filesRouter.post("/register", async (c) => {
-	if (!hasServiceToken(c)) return c.json({ error: "Unauthorized" }, 401);
+	if (!fromEngine(c)) return c.json({ error: "Unauthorized" }, 401);
 
 	const body = await c.req
 		.json<{
@@ -69,6 +64,8 @@ filesRouter.post("/register", async (c) => {
 
 	const { projectId, userId, threadId, fileName, fileSize } = body;
 	if (!projectId || !UUID.test(projectId)) return c.json({ error: "A valid projectId is required" }, 400);
+	const engine = await engineFor(c, projectId);
+	if (!engine?.ok) return c.json({ error: engine?.error ?? "Unauthorized" }, engine?.status ?? 401);
 	if (!userId || !UUID.test(userId)) return c.json({ error: "A valid userId is required" }, 400);
 	if (!threadId || typeof threadId !== "string" || threadId.length > 255) {
 		return c.json({ error: "threadId is required" }, 400);
@@ -84,8 +81,9 @@ filesRouter.post("/register", async (c) => {
 	const db = c.get("db");
 	const [project] = await db.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, projectId)).limit(1);
 	if (!project) return c.json({ error: "Project not found" }, 404);
-	const [user] = await db.select({ id: users.id }).from(users).where(eq(users.id, userId)).limit(1);
-	if (!user) return c.json({ error: "User not found" }, 404);
+	const [user] = await db.select({ id: users.id, orgId: users.orgId, role: users.role }).from(users).where(eq(users.id, userId)).limit(1);
+	// An engine with its own key saves files for its organization's people only.
+	if (!user || (engine.via === "key" && user.role !== "super_admin" && user.orgId !== project.orgId)) return c.json({ error: "User not found" }, 404);
 
 	const safeName = sanitizeFileName(fileName);
 
@@ -96,6 +94,7 @@ filesRouter.post("/register", async (c) => {
 		.where(
 			and(
 				eq(files.kind, "agent_output"),
+				eq(files.projectId, projectId),
 				eq(files.ownerType, "thread"),
 				eq(files.ownerId, threadId),
 				eq(files.fileName, safeName),
@@ -130,14 +129,14 @@ filesRouter.post("/register", async (c) => {
 
 /**
  * POST /files/:id/complete
- * Auth: X-SA-Service-Token
+ * Auth: the project's engine (lib/engine-auth.ts)
  * Returns: { fileId, fileName, size, contentType, version }
  *
  * The PUT bypasses this worker, so this is where the object is checked: it must
  * exist, be non-empty and be within the size limit. A file that fails is removed.
  */
 filesRouter.post("/:id/complete", async (c) => {
-	if (!hasServiceToken(c)) return c.json({ error: "Unauthorized" }, 401);
+	if (!fromEngine(c)) return c.json({ error: "Unauthorized" }, 401);
 
 	const id = c.req.param("id");
 	if (!UUID.test(id)) return c.json({ error: "File not found" }, 404);
@@ -145,6 +144,9 @@ filesRouter.post("/:id/complete", async (c) => {
 	const db = c.get("db");
 	const [row] = await db.select().from(files).where(and(eq(files.id, id), eq(files.kind, "agent_output"))).limit(1);
 	if (!row) return c.json({ error: "File not found" }, 404);
+	const engine = await engineFor(c, row.projectId);
+	// Another project's file is simply not there.
+	if (!engine?.ok) return engine?.status === 503 ? c.json({ error: engine.error }, 503) : c.json({ error: "File not found" }, 404);
 	if (row.status === "deleted" || row.status === "expired") return c.json({ error: "File is no longer available" }, 410);
 
 	const checked = await checkObject(c.env, row.r2Key);

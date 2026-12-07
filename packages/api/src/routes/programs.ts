@@ -1,7 +1,7 @@
 /**
  * The program catalogue of one project.
  *
- * Two callers. Engines, with the internal service token, list what to run and
+ * Two callers. Engines (lib/engine-auth.ts) list what to run and
  * fetch signed download links. Admins (and the publish CLI, which also carries
  * the service token) register builds, complete uploads, publish, unpublish and
  * pin. Archive bytes go through the worker's R2 binding (small files; R2
@@ -25,6 +25,7 @@ import { adminView, builtKey, currentRows, draftsFor, engineView, parseRegistrat
 import { claimProgram, programsAccess, type ProgramAccess } from "../lib/programs/access";
 import { notifyPrograms } from "../lib/programs/notify";
 import { projectAllowed } from "../lib/project-scope";
+import { engineFor } from "../lib/engine-auth";
 
 const router = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -32,12 +33,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type Caller = { kind: "service"; who: string } | { kind: "user"; email: string; access: AccessCaller; tokenSource?: AppVariables["tokenSource"] };
 
-function hasServiceToken(c: AppContext): boolean {
-  const token = c.req.header("X-SA-Service-Token");
-  return Boolean(token) && token === c.env.SA_INTERNAL_SERVICE_TOKEN;
-}
-
-type Checked = { ok: true; caller: Caller; orgId: string } | { ok: false; status: 401 | 403 | 404; error: string };
+type Checked = { ok: true; caller: Caller; orgId: string } | { ok: false; status: 401 | 403 | 404 | 503; error: string };
 type Project = { id: string; orgId: string };
 type Person = {
   userId: string; role: AppVariables["userRole"]; roleId: string | null; orgId: string | null; orgRole: string; projectScope: string;
@@ -78,7 +74,7 @@ async function checkUser(db: AppContext["var"]["db"], project: Project, userId: 
 }
 
 /**
- * Service token, or a signed-in user of the project's org. `adminOnly` routes
+ * The project's engine, or a signed-in user of the project's org. `adminOnly` routes
  * (register, upload, download the source) need the program.publish permission. Publishing
  * doesn't: that is decided per program.
  */
@@ -87,7 +83,8 @@ async function caller(c: AppContext, projectId: string, opts: { adminOnly: boole
   const db = c.get("db");
   const [project] = await db.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, projectId)).limit(1);
   if (!project) return { ok: false, status: 404, error: "Project not found" };
-  if (hasServiceToken(c)) return { ok: true, caller: { kind: "service", who: c.req.header("X-SA-Actor") ?? "service" }, orgId: project.orgId };
+  const engine = await engineFor(c, projectId);
+  if (engine) return engine.ok ? { ok: true, caller: { kind: "service", who: c.req.header("X-SA-Actor") ?? "service" }, orgId: project.orgId } : engine;
   const auth = await authenticateRequest(c as any);
   if (!auth.ok) return { ok: false, status: 401, error: auth.error };
   return checkPerson(db, { id: projectId, orgId: project.orgId }, auth, opts);

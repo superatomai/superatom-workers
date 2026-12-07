@@ -29,6 +29,7 @@ import type { Env, AppVariables } from "../types";
 import { authMiddleware, authenticateRequest } from "../middleware/auth";
 import { projectPermissionsIn } from "../lib/project-roles";
 import { projectAllowed } from "../lib/project-scope";
+import { engineFor } from "../lib/engine-auth";
 
 // 5 MB is the S3/R2 minimum part size (except for the last part).
 // 10 MB chosen as default — gives 100 parts for a 1 GB file, well under the 10,000 cap.
@@ -122,7 +123,7 @@ function sourceFileProject(key: unknown): string | null {
 }
 
 /**
- * Who may read or remove a stored data file: an engine (service token), or a
+ * Who may read or remove a stored data file: the project's engine, or a
  * signed-in user of the file's project holding `permission` on its data sources.
  */
 async function mayUseSourceFile(
@@ -130,10 +131,10 @@ async function mayUseSourceFile(
   projectId: string,
   permission: "source.edit" | "source.delete",
 ): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 404 | 503; error: string }> {
-  const serviceToken = c.req.header("X-SA-Service-Token");
-  if (serviceToken && serviceToken === c.env.SA_INTERNAL_SERVICE_TOKEN) return { ok: true };
+  const engine = await engineFor(c, projectId);
+  if (engine) return engine.ok ? { ok: true } : engine;
 
-  // authMiddleware can't run after the service-token branch above, so run the
+  // authMiddleware can't run after the engine branch above, so run the
   // same check directly — including the per-org secret and account status.
   const auth = await authenticateRequest(c);
   if (!auth.ok) return auth;
