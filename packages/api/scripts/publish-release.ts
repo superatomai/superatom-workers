@@ -466,6 +466,7 @@ async function main() {
       depsArgs.push("--build-context", `deps=oci-layout://${deps.layout}@${deps.digest}`);
     }
     await sh("docker", ["buildx", "build", "--builder", "ocibuilder", ...depsArgs,
+      "--build-arg", `SA_BUILD_VERSION=${version}`,
       "--output", `type=oci,dest=${join(work, "image.tar")}`, "-t", repoTag, tree]);
 
     const layout = join(work, "oci");
