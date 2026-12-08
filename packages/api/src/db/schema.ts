@@ -359,6 +359,29 @@ export const projectPrograms = pgTable(
   ]
 );
 
+/**
+ * A password or key the project's programs use (lib/secret-values.ts, routes/secrets.ts). Saved once;
+ * `programs` names who may use it, so a new version of one keeps its access.
+ */
+export const projectSecrets = pgTable(
+  "project_secrets",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    // As program.json lists it in capabilities.secrets.
+    name: varchar("name", { length: 128 }).notNull(),
+    // Encrypted; never sent to a browser.
+    valueEnc: text("value_enc").notNull(),
+    programs: jsonb("programs").$type<string[]>().notNull().default([]),
+    // Who last saved the value, and when.
+    setBy: uuid("set_by").references(() => users.id, { onDelete: "set null" }),
+    setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex("project_secrets_name_idx").on(table.projectId, table.name)]
+);
+
 export const projectProgramsRelations = relations(projectPrograms, ({ one }) => ({
   project: one(projects, { fields: [projectPrograms.projectId], references: [projects.id] }),
 }));

@@ -41,7 +41,7 @@ type Person = {
 };
 
 /** A person in the project: of its org, with it in their scope, and holding program.publish when `adminOnly`. */
-async function checkPerson(db: AppContext["var"]["db"], project: Project, person: Person, opts: { adminOnly: boolean }): Promise<Checked> {
+export async function checkPerson(db: AppContext["var"]["db"], project: Project, person: Person, opts: { adminOnly: boolean }): Promise<Checked> {
   if (person.role !== "super_admin" && person.orgId !== project.orgId) return { ok: false, status: 403, error: "Not permitted for this project" };
   const access: AccessCaller = {
     userId: person.userId, userRole: person.role, roleId: person.roleId, orgId: person.orgId, orgRole: person.orgRole,

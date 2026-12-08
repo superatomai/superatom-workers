@@ -180,6 +180,8 @@ export const PERMISSION_CATALOGUE = [
       { key: "program.publish", label: "Publish, unpublish and pin programs", requires: ["program.view"] },
       // Not whether they can open programs: who else may use each one. You must see the programs first.
       { key: "program.access", label: "Choose who may use each program: the assistant and each member", requires: ["program.view"] },
+      // Passwords and keys programs use. Kept apart from publishing: writing a program and handing it a password are two things.
+      { key: "program.secrets", label: "Save secrets and choose which programs may use them", requires: ["program.view"] },
       { key: "update.view", label: "View the project's engine updates", requires: [IN_A_PROJECT] },
       { key: "update.apply", label: "Update the project's engine servers", requires: ["update.view"] },
     ],

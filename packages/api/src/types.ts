@@ -88,6 +88,8 @@ export type Env = {
   EMAIL_SENDERS?: string;
   /** Encrypts orgs' own Resend keys at rest (lib/email-keys.ts). */
   EMAIL_KEYS_SECRET?: string;
+  /** Encrypts the secrets projects save for their programs (lib/secret-values.ts). A different value per environment. */
+  PROJECT_SECRETS_KEY?: string;
   EMAIL_UNSUBSCRIBE_SECRET?: string;
   /** Private R2 bucket for email attachments, reached through the S3 API like source files. */
   EMAIL_ATTACHMENTS_BUCKET_NAME?: string;
