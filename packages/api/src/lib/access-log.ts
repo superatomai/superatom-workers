@@ -10,7 +10,8 @@
  *   role.created, role.edited, role.deleted,
  *   grant.added, grant.changed, grant.removed,
  *   object.handed_over, object.status_changed,
- *   project.member_added, project.member_removed, project.member_role_changed
+ *   project.member_added, project.member_removed, project.member_role_changed,
+ *   secret.saved, secret.deleted, secret.program_allowed, secret.program_removed (never the value)
  */
 import { accessLog } from "../db/schema";
 import type { Database } from "../db";
@@ -39,6 +40,10 @@ export type AccessAction =
   | "project.member_added"
   | "project.member_removed"
   | "project.member_role_changed"
+  | "secret.saved"
+  | "secret.deleted"
+  | "secret.program_allowed"
+  | "secret.program_removed"
   | "access.refused";
 
 export type AccessEntry = {

@@ -8,12 +8,12 @@ import { and, eq, inArray } from "drizzle-orm";
 import { apps, objectDenials, objectGrants, objects, organizations, projectMembers, rolePermissions, roles, userPermissionLimits, users } from "../db/schema";
 import type { Database } from "../db";
 import {
-  GRAPH_OBJECT_TYPES, ITEM_SHAREABLE, PROJECT_OBJECT, SOURCE_OBJECT, appActions, graphItemActions, isOwnedType, objectActions, sharedFreely, sourceActions,
+  GRAPH_OBJECT_TYPES, ITEM_SHAREABLE, PROGRAM_OBJECT, PROJECT_OBJECT, SOURCE_OBJECT, appActions, graphItemActions, isOwnedType, objectActions, programActions, sharedFreely, sourceActions, takenFrom,
   type AppAccess, type Caller, type ObjectAccess,
 } from "./access";
 import { isObjectAction, type ObjectAction } from "./object-policy";
 import { isAdminEverywhere, orgRoleOf, permissionsOf, type UserRoleKind } from "./permissions";
-import { effectiveProjectRoleId, projectPermissionsOf, projectRolesById, type ProjectRole } from "./project-roles";
+import { effectiveProjectRoleId, projectAdminRoleId, projectPermissionsOf, projectRolesById, type ProjectRole } from "./project-roles";
 
 export type AccessEntry = {
   userId: string;
@@ -29,12 +29,14 @@ export type AccessEntry = {
   /** Where their access comes from first; "none": in the project, but can't open it. */
   via: "owner" | "admin" | "role" | "share" | "none";
   roleName: string | null;
-  /** What their org role, project role or ownership gives here (restrictions narrow this). */
+  /** What their org role, project role, ownership or a share with their role gives here (restrictions narrow this). */
   base: ObjectAction[];
   /** Their own share on it; null when none. */
   shared: ObjectAction[] | null;
   /** Restrictions on them here. */
   taken: ObjectAction[];
+  /** Restrictions on their role here; what's shared with them by name stays. */
+  takenFromRole: ObjectAction[];
   /** What they can actually do, as the API decides it. */
   actions: ObjectAction[];
   /** View comes only from "Available to everyone": switching it off takes their View away. */
@@ -57,8 +59,11 @@ export type PersonInput = {
   /** Shares and restrictions reaching them (on them, their org role, their project role, or everyone), on the item and on its project. */
   onItem: Reach;
   onProject: Reach;
+  /** The item's shares with a role of theirs. */
+  sharedWithRole: ObjectAction[];
   shared: ObjectAction[] | null;
   taken: ObjectAction[];
+  takenFromRole: ObjectAction[];
 };
 
 export type Reach = { grants: ObjectAction[]; denies: ObjectAction[] };
@@ -84,6 +89,12 @@ export const graphItem = (a: Pick<ObjectAccess, "object" | "orgId" | "projectId"
   ...a,
   decide: (caller, item, project, inScope) =>
     graphItemActions(caller, a.object, [...item.grants, ...project.grants], [...item.denies, ...project.denies], inScope, a.builtIn),
+});
+
+/** A program, as it is once published: what its owner's ticks are about. */
+export const programItem = (a: Pick<ObjectAccess, "object" | "orgId" | "projectId">): ListItem => ({
+  ...a,
+  decide: (caller, item, _project, inScope) => (inScope ? programActions(caller, a.projectId, a.object, true, item.grants, item.denies) : []),
 });
 
 /** A project: objectActions on it. */
@@ -119,8 +130,8 @@ export function accessEntryFor(p: PersonInput, item: ListItem): AccessEntry {
     ...(p.ownsProject && p.orgPermissions.includes("platform.access") ? { ownsProjects: new Set([item.projectId]) } : {}),
   };
   const actions = item.decide(caller, p.onItem, p.onProject, p.inProject);
-  // What they'd have from who they are alone: no shares, no restrictions.
-  const base = item.decide(caller, NOTHING, NOTHING, p.inProject);
+  // What they'd have without a share of their own, and with no restrictions.
+  const base = item.decide(caller, { grants: p.sharedWithRole, denies: [] }, NOTHING, p.inProject);
   const withoutEveryone = item.decide(caller, p.onItem, p.onProject, p.inProject, false);
   const via: AccessEntry["via"] =
     item.object.ownerId === p.userId ? "owner" : adminEverywhere ? "admin" : base.includes("view") ? "role" : p.shared ? "share" : "none";
@@ -140,6 +151,7 @@ export function accessEntryFor(p: PersonInput, item: ListItem): AccessEntry {
     base,
     shared: p.shared,
     taken: p.taken,
+    takenFromRole: p.takenFromRole,
     actions,
     viewOnlyFromEveryone: actions.includes("view") && !withoutEveryone.includes("view"),
   };
@@ -150,6 +162,7 @@ export async function itemFor(db: Database, target: Pick<ObjectAccess, "object" 
   if (target.object.type === PROJECT_OBJECT) return () => projectItem(target);
   if (target.object.type === SOURCE_OBJECT) return (projectObject) => sourceItem(target, projectObject);
   if ((GRAPH_OBJECT_TYPES as readonly string[]).includes(target.object.type)) return () => graphItem(target);
+  if (target.object.type === PROGRAM_OBJECT) return () => programItem(target);
   const [[app], defaultAppId] = await Promise.all([
     db.select().from(apps).where(eq(apps.id, target.object.refId)).limit(1),
     defaultAppOf(db, target.orgId),
@@ -162,21 +175,23 @@ export async function itemFor(db: Database, target: Pick<ObjectAccess, "object" 
  * owned item or a data source, anything but delete and hand over; on a project, only what
  * their role gives. To a role: on an owned item, anything but delete and hand over; else
  * View. Someone who can't sign in, or everyone in the org: View only.
+ * `takenFromRole`: what a restriction on their role takes, which a share with them gives back.
  * Null: the person isn't in the item's project.
  */
 export async function shareCeiling(
   db: Database,
   target: Pick<ObjectAccess, "object" | "orgId" | "projectId">,
   principal: { type: string; id: string }
-): Promise<{ actions: ObjectAction[]; roleName: string | null } | null> {
+): Promise<{ actions: ObjectAction[]; roleName: string | null; takenFromRole: ObjectAction[] } | null> {
   const owned = isOwnedType(target.object.type);
   if (principal.type !== "user") {
-    return { actions: owned && principal.type === "role" ? [...ITEM_SHAREABLE] : ["view"], roleName: null };
+    return { actions: owned && principal.type === "role" ? [...ITEM_SHAREABLE] : ["view"], roleName: null, takenFromRole: [] };
   }
   const entry = (await accessList(db, target, await itemFor(db, target))).find((e) => e.userId === principal.id);
   if (!entry || (!entry.inProject && entry.via !== "owner")) return null;
-  if (!entry.signsIn) return { actions: ["view"], roleName: entry.roleName };
-  return { actions: sharedFreely(target.object.type) ? [...ITEM_SHAREABLE] : entry.base, roleName: entry.roleName };
+  const { roleName, takenFromRole } = entry;
+  if (!entry.signsIn) return { actions: ["view"], roleName, takenFromRole };
+  return { actions: sharedFreely(target.object.type) ? [...ITEM_SHAREABLE] : entry.base, roleName, takenFromRole };
 }
 
 /** The org's default app (open to everyone), for appItem. */
@@ -238,11 +253,12 @@ async function entriesFor(
   const ids = people.map((p) => p.id);
   const customRoleIds = [...new Set(people.filter((p) => p.roleId && !p.roleIsSystem).map((p) => p.roleId!))];
   const objectIds = [...new Set([...items.map((i) => i.object.id), ...(projectObject ? [projectObject.id] : [])])];
-  const [customPerms, limits, grants, denials] = await Promise.all([
+  const [customPerms, limits, grants, denials, adminRoleId] = await Promise.all([
     customRoleIds.length ? db.select().from(rolePermissions).where(inArray(rolePermissions.roleId, customRoleIds)) : Promise.resolve([]),
     ids.length ? db.select().from(userPermissionLimits).where(inArray(userPermissionLimits.userId, ids)) : Promise.resolve([]),
     db.select().from(objectGrants).where(inArray(objectGrants.objectId, objectIds)),
     db.select().from(objectDenials).where(inArray(objectDenials.objectId, objectIds)),
+    projectAdminRoleId(db),
   ]);
   const rowOf = new Map(members.map((m) => [m.userId, m.roleId]));
   const roleIdOf = (p: (typeof people)[number]) => effectiveProjectRoleId(rowOf.get(p.id) ?? null, p.projectScope, p.allProjectsRoleId);
@@ -259,18 +275,22 @@ async function entriesFor(
       limits: limits.filter((l) => l.userId === p.id).map((l) => l.permission),
     });
     const projectRoleId = roleIdOf(p);
+    // Theirs as in lib/access/records.ts principalsOf: an org Admin is an Admin in every project.
+    const roleIds = [p.roleId, projectRoleId, orgRole === "admin" ? adminRoleId : null];
     const reaches = (r: { principalType: string; principalId: string }) =>
       (r.principalType === "user" && r.principalId === p.id) ||
-      (r.principalType === "role" && (r.principalId === p.roleId || r.principalId === projectRoleId)) ||
+      (r.principalType === "role" && roleIds.includes(r.principalId)) ||
       (r.principalType === "org" && r.principalId === ref.orgId);
     const actionsOf = (rows: { actions?: string[]; action?: string }[]) =>
       rows.flatMap((r) => (r.actions ?? (r.action ? [r.action] : []))).filter(isObjectAction);
-    const reach = (objectId: string | undefined): Reach =>
-      objectId
-        ? { grants: actionsOf(grants.filter((g) => g.objectId === objectId && reaches(g))), denies: actionsOf(denials.filter((d) => d.objectId === objectId && reaches(d))) }
-        : NOTHING;
+    const ownOn = (objectId: string) => grants.find((g) => g.objectId === objectId && g.principalType === "user" && g.principalId === p.id);
+    const deniesOn = (objectId: string) => denials.filter((d) => d.objectId === objectId && reaches(d));
+    const reach = (objectId: string): Reach => ({
+      grants: actionsOf(grants.filter((g) => g.objectId === objectId && reaches(g))),
+      denies: takenFrom(deniesOn(objectId), ownOn(objectId)?.actions ?? []),
+    });
     items.forEach((item, i) => {
-      const own = grants.find((g) => g.objectId === item.object.id && g.principalType === "user" && g.principalId === p.id);
+      const own = ownOn(item.object.id);
       // The project's own entry: the item is the project, so nothing comes twice.
       const onProject = projectObject && projectObject.id !== item.object.id ? reach(projectObject.id) : NOTHING;
       out[i].push(accessEntryFor(
@@ -288,8 +308,10 @@ async function entriesFor(
           ownsProject: projectObject?.ownerId === p.id,
           onItem: reach(item.object.id),
           onProject,
+          sharedWithRole: actionsOf(grants.filter((g) => g.objectId === item.object.id && g.principalType === "role" && reaches(g))),
           shared: own ? own.actions.filter(isObjectAction) : null,
-          taken: denials.filter((d) => d.objectId === item.object.id && d.principalType === "user" && d.principalId === p.id).map((d) => d.action).filter(isObjectAction),
+          taken: actionsOf(deniesOn(item.object.id).filter((d) => d.principalType === "user")),
+          takenFromRole: actionsOf(deniesOn(item.object.id).filter((d) => d.principalType !== "user")),
         },
         item
       ));

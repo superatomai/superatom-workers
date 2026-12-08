@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { appActions, isOrgAdmin, isProjectAdmin, legacyPermission, mayRestrict, objectActions, projectPowers, sharedFreely, signsIn, sourceActions, type Caller } from "../../../src/lib/access/rules";
+import { appActions, isOrgAdmin, isProjectAdmin, legacyPermission, mayRestrict, objectActions, projectPowers, sharedFreely, signsIn, sourceActions, takenFrom, type Caller } from "../../../src/lib/access/rules";
 import { beyondCeiling } from "../../../src/routes/permissions";
 import { BUILTIN_ACTIONS, OBJECT_ACTIONS, type ObjectAction } from "../../../src/lib/object-policy";
 import { PROJECT_PERMISSIONS, isAdminEverywhere, requirementsOf } from "../../../src/lib/permissions";
@@ -389,6 +389,21 @@ describe("beyondCeiling: why a share asks for too much", () => {
 
   it("project: no more than their role", () => {
     assert.match(beyondCeiling("project", "user", ["edit"], "Viewer"), /Their role here \(Viewer\) doesn't allow edit/);
+  });
+});
+
+describe("takenFrom: the person comes before their role", () => {
+  const onRole = { principalType: "role", action: "edit" };
+  const onThem = { principalType: "user", action: "edit" };
+
+  it("a restriction on their role, or on everyone, takes it from them", () => {
+    assert.deepEqual(takenFrom([onRole, { principalType: "org", action: "share" }], []), ["edit", "share"]);
+  });
+  it("shared with them by name, they keep that, and only that", () => {
+    assert.deepEqual(takenFrom([onRole, { principalType: "role", action: "share" }], ["view", "edit"]), ["share"]);
+  });
+  it("a restriction on them takes it, whatever was shared with them", () => {
+    assert.deepEqual(takenFrom([onRole, onThem], ["view", "edit"]), ["edit"]);
   });
 });
 

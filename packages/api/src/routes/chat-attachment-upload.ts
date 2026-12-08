@@ -34,6 +34,7 @@ import type { Env, AppVariables } from "../types";
 import { authMiddleware, authenticateRequest } from "../middleware/auth";
 import { assertProjectAccess, type AppContext } from "../lib/project-access";
 import { r2S3Client, objectUrl, deleteObject } from "../lib/r2-objects";
+import { engineFor } from "../lib/engine-auth";
 
 const KEY_PREFIX = "chat-attachments/";
 
@@ -112,15 +113,20 @@ async function authorizeKeyAccess(
 	const parsed = parseKey(key);
 	if (!parsed) return { ok: false, status: 400, error: "Invalid key" };
 
-	const serviceToken = c.req.header("X-SA-Service-Token");
-	if (serviceToken && serviceToken === c.env.SA_INTERNAL_SERVICE_TOKEN) {
-		if (claim.projectId === undefined && claim.userId === undefined) {
+	const engine = await engineFor(c, parsed.projectId);
+	if (engine) {
+		if (!engine.ok) return engine;
+		// With its own key the project is already proven; whose file it is, the engine still says.
+		if (engine.via === "token" && claim.projectId === undefined && claim.userId === undefined) {
 			console.warn(`[chat-attachment] service-token call names no project/user (engine predates the owner check): ${key}`);
 			return { ok: true };
 		}
-		if (parsed.projectId !== claim.projectId || parsed.userId !== claim.userId) {
+		const wrongProject = claim.projectId !== undefined && parsed.projectId !== claim.projectId;
+		const wrongUser = claim.userId !== undefined && parsed.userId !== claim.userId;
+		const halfNamed = engine.via === "token" && (claim.projectId === undefined || claim.userId === undefined);
+		if (wrongProject || wrongUser || halfNamed) {
 			console.warn(
-				`[chat-attachment] service-token call refused: asked for project ${String(claim.projectId)} ` +
+				`[chat-attachment] engine call refused: asked for project ${String(claim.projectId)} ` +
 				`user ${String(claim.userId)}, key belongs to project ${parsed.projectId} user ${parsed.userId}`,
 			);
 			return { ok: false, status: 403, error: "Not permitted for this file" };
@@ -128,7 +134,7 @@ async function authorizeKeyAccess(
 		return { ok: true };
 	}
 
-	// authMiddleware can't run after the service-token branch above, so run the
+	// authMiddleware can't run after the engine branch above, so run the
 	// same check and populate the same context it would.
 	const auth = await authenticateRequest(c);
 	if (!auth.ok) return auth;

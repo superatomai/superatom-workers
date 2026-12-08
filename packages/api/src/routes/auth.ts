@@ -6,6 +6,7 @@ import { authMiddleware } from "../middleware/auth";
 import { roleAndPermissions } from "../lib/permissions";
 import { accessibleApps, legacyPermission } from "../lib/access";
 import { allowedProjects } from "../lib/project-scope";
+import { projectConfigsOf } from "../lib/project-configs";
 // Sign-in's database calls get two retries (three attempts) through this helper.
 import { errorInfo, withDbRetry } from "../lib/db-retry";
 import { verifyTurnstile } from "../lib/turnstile";
@@ -424,6 +425,8 @@ auth.get("/me", authMiddleware, async (c) => {
   // Resolved by authMiddleware from the user's role row, on this request.
   const orgRole = c.get("orgRole");
   const permissions = c.get("permissions");
+  // Their access configuration in each project: { [projectId]: config }, or null.
+  const config = await projectConfigsOf(db, userId);
 
   // Super admin: no org, no app list
   if (role === "super_admin") {
@@ -435,6 +438,7 @@ auth.get("/me", authMiddleware, async (c) => {
         role,
         orgRole,
         permissions,
+        config,
       },
       organization: null,
       apps: [],
@@ -483,6 +487,7 @@ auth.get("/me", authMiddleware, async (c) => {
       role,
       orgRole,
       permissions,
+      config,
       projectScope: reachable ? "selected" : "all",
       projectIds: reachable ? [...reachable] : null,
     },

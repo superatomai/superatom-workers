@@ -16,14 +16,17 @@
  *  6. Shares.  On an owned item or a data source, whatever was ticked, never delete or
  *     hand over. On a project, never more than the role gives. Someone who can't sign
  *     in: View only.
- *  7. Restrictions take actions away from everyone but the owner (rules 2 and 3).
+ *  7. Restrictions take actions away from everyone but the owner (rules 2 and 3). The person
+ *     comes before their role: what was shared with them stays, though their role is restricted.
+ *     Nobody lifts one on themselves or their own role; someone above them does.
  *  8. Only the current owner hands over; with no owner yet, an org Owner/Admin may give it one.
  *  9. A disabled item shows only to those who can share or disable it.
  *
  * Owned items: dashboards, reports, chat agents, apps, domains and concepts.
  * Shared resources: projects and data sources, reached through roles.
+ * Programs: owned too, but publishing one is never a role's (programActions).
  */
-import { BUILTIN_ACTIONS, OBJECT_ACTIONS, effectiveActions, type ObjectAction } from "../object-policy";
+import { BUILTIN_ACTIONS, OBJECT_ACTIONS, effectiveActions, isObjectAction, type ObjectAction } from "../object-policy";
 import { PROJECT_PERMISSIONS, type Permission } from "../permissions";
 import type { objects, apps } from "../../db/schema";
 
@@ -40,6 +43,8 @@ export type GraphObjectType = (typeof GRAPH_OBJECT_TYPES)[number];
 /** A project and a data source can be shared too; a project's role covers what is in it. */
 export const PROJECT_OBJECT = "project";
 export const SOURCE_OBJECT = "source";
+/** A program, known by project and name together (lib/programs/access.ts). */
+export const PROGRAM_OBJECT = "program";
 
 /** The permission each kind of app needs to be created (lib/permissions.ts). */
 export const CREATE_PERMISSION: Record<(typeof APP_OBJECT_TYPES)[number], Permission> = {
@@ -71,9 +76,15 @@ export type Caller = {
   ownsProjects?: ReadonlySet<string>;
 };
 
-/** Dashboards, reports, chat agents, apps, domains and concepts: each owned by one person, who decides who gets what. */
+/** Dashboards, reports, chat agents, apps, domains, concepts and programs: each owned by one person, who decides who gets what. */
 export const isOwnedType = (type: string) =>
-  (APP_OBJECT_TYPES as readonly string[]).includes(type) || (GRAPH_OBJECT_TYPES as readonly string[]).includes(type);
+  (APP_OBJECT_TYPES as readonly string[]).includes(type) || (GRAPH_OBJECT_TYPES as readonly string[]).includes(type) || type === PROGRAM_OBJECT;
+
+/**
+ * What only an item's owner and its project's owner give or take away on this kind of item, not
+ * even its Admins: publishing a program. There, only those two restrict anyone either.
+ */
+export const givenByOwners = (type: string): readonly ObjectAction[] => (type === PROGRAM_OBJECT ? ["edit"] : []);
 
 /** A share on it gives what was ticked, with no role ceiling: owned items and data sources (rule 6). */
 export const sharedFreely = (type: string) => isOwnedType(type) || type === SOURCE_OBJECT;
@@ -160,6 +171,11 @@ export function sharedOnItem(caller: Caller, grants: ObjectAction[]): ObjectActi
   return grants.filter((a) => (signsIn(caller) ? ITEM_SHAREABLE.includes(a) : a === "view"));
 }
 
+/** Rule 7: what the restrictions reaching one person take from them on one object, where `own` is shared with them by name. */
+export function takenFrom(restrictions: readonly { principalType: string; action: string }[], own: readonly string[]): ObjectAction[] {
+  return restrictions.filter((r) => r.principalType === "user" || !own.includes(r.action)).map((r) => r.action).filter(isObjectAction);
+}
+
 /** Rule 8: only the current owner may transfer something; with no owner yet, an org Owner/Admin may give it one. */
 export function onlyOwnerHandsOver(actions: ObjectAction[], caller: Caller, object: ObjectRow | null): ObjectAction[] {
   const mayHandOver = object ? (object.ownerId ? object.ownerId === caller.userId : isOrgAdmin(caller)) : false;
@@ -202,6 +218,32 @@ export function graphItemActions(caller: Caller, object: ObjectRow, grants: Obje
   const held = caller.projectPermissions?.get(projectId) ?? [];
   const fromRole: ObjectAction[] = builtIn && held.includes("instructions.edit") ? ["view", "edit"] : [];
   return ownedItemActions(caller, { type: object.type, projectId }, object.orgId, object, [...grants, ...fromRole], denies, inScope, held.includes("graph.view"));
+}
+
+/**
+ * A program (4 Dec). Create is uploading a new version, Edit is publishing (unpublishing and
+ * choosing the live version too), Share is choosing who may use it.
+ *
+ * Its owner and the project's owner can do everything, and only they let others publish it,
+ * Admins included. Admins get Share unless an owner takes it away. While nothing is published
+ * it's private: besides the owners, only those ticked see it.
+ * `object` null: uploaded before owners were kept, so roles decide, as they did then.
+ */
+export function programActions(caller: Caller, projectId: string, object: ObjectRow | null, published: boolean,
+  grants: ObjectAction[], denies: ObjectAction[]): ObjectAction[] {
+  const held = caller.projectPermissions?.get(projectId) ?? [];
+  if (!object) {
+    return effectiveActions([
+      "view",
+      ...(held.includes("program.publish") ? (["create", "edit"] as const) : []),
+      ...(held.includes("program.access") ? (["share"] as const) : []),
+    ], []);
+  }
+  if (object.ownerId === caller.userId || caller.ownsProjects?.has(projectId)) return [...OBJECT_ACTIONS];
+  const fromRole: ObjectAction[] = !published ? [] : isProjectAdmin(held) ? ["view", "share"] : ["view"];
+  const actions = effectiveActions([...fromRole, ...sharedOnItem(caller, grants)], denies);
+  // Someone whose role is ticked but who was unticked themselves has only View left: not while it's private.
+  return published || actions.some((a) => a !== "view") ? actions : [];
 }
 
 /** A project or data source object. */

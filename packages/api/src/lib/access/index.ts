@@ -22,7 +22,7 @@ import {
 } from "./rules";
 
 export * from "./rules";
-export { ensureAppObjects, ensureProjectObjects, graphItemKey, projectsSharedWith, projectsWithGraphItems, sourceRef, type GraphItemRef } from "./records";
+export { ensureAppObjects, ensureProjectObjects, graphItemKey, projectsSharedWith, projectsWithGraphItems, roleRestrictionsOn, sourceRef, type GraphItemRef } from "./records";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

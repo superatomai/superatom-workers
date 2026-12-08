@@ -27,6 +27,9 @@ import { eq } from "drizzle-orm";
 import { projects } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, authenticateRequest } from "../middleware/auth";
+import { projectPermissionsIn } from "../lib/project-roles";
+import { projectAllowed } from "../lib/project-scope";
+import { engineFor } from "../lib/engine-auth";
 
 // 5 MB is the S3/R2 minimum part size (except for the last part).
 // 10 MB chosen as default — gives 100 parts for a 1 GB file, well under the 10,000 cap.
@@ -105,6 +108,46 @@ async function assertProjectAccess(
     return { ok: false, status: 403, error: "Forbidden: project belongs to another organization" };
   }
   return { ok: true };
+}
+
+/**
+ * The project a data file's key names, or null when the key is not a data file's
+ * (sources/{projectId}/{upload}/{name}). A signed link is a URL, so a part a URL
+ * would read as something else (".." climbs into another project) is refused.
+ */
+function sourceFileProject(key: unknown): string | null {
+  if (typeof key !== "string" || /[?#%\\\u0000-\u001f]/.test(key)) return null;
+  const parts = key.split("/");
+  if (parts.length < 3 || parts[0] !== "sources" || parts.some((p) => p === "" || p === "." || p === "..")) return null;
+  return parts[1];
+}
+
+/**
+ * Who may read or remove a stored data file: the project's engine, or a
+ * signed-in user of the file's project holding `permission` on its data sources.
+ */
+async function mayUseSourceFile(
+  c: any,
+  projectId: string,
+  permission: "source.edit" | "source.delete",
+): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 404 | 503; error: string }> {
+  const engine = await engineFor(c, projectId);
+  if (engine) return engine.ok ? { ok: true } : engine;
+
+  // authMiddleware can't run after the engine branch above, so run the
+  // same check directly — including the per-org secret and account status.
+  const auth = await authenticateRequest(c);
+  if (!auth.ok) return auth;
+  if (auth.role === "super_admin") return { ok: true };
+
+  const db = c.get("db") as AppVariables["db"];
+  const [project] = await db.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, projectId)).limit(1);
+  if (!project) return { ok: false, status: 404, error: "Project not found" };
+  const refused = { ok: false, status: 403, error: "Not permitted for this file" } as const;
+  if (project.orgId !== auth.orgId) return refused;
+  if (!(await projectAllowed(db, { userId: auth.userId, userRole: auth.role, orgRole: auth.orgRole, projectScope: auth.projectScope }, projectId))) return refused;
+  const held = (await projectPermissionsIn(db, { userId: auth.userId, orgRole: auth.orgRole, orgPermissions: auth.permissions }, [projectId])).get(projectId) ?? [];
+  return held.includes(permission) ? { ok: true } : refused;
 }
 
 /**
@@ -273,27 +316,21 @@ sourceUploadRouter.post("/abort", authMiddleware, async (c) => {
  * Returns a presigned GET URL the backend uses to download the file.
  *
  * Auth: accepts either
- *   (a) a normal Bearer JWT (user-initiated download), or
+ *   (a) a Bearer JWT of someone who may edit the file's project's data sources, or
  *   (b) an internal service token via X-SA-Service-Token header (backend → worker).
  *
  * Body: { key }
  * Returns: { url, expiresIn }
  */
 sourceUploadRouter.post("/signed-get", async (c) => {
-  const serviceToken = c.req.header("X-SA-Service-Token");
-  const isService = !!serviceToken && serviceToken === c.env.SA_INTERNAL_SERVICE_TOKEN;
-
-  // If not a service call, require a normal JWT.
-  if (!isService) {
-    // Can't mount authMiddleware per-route after the service-token branch above,
-    // so run the same check directly — including the per-org secret and the
-    // account status lookup, not just the signature.
-    const auth = await authenticateRequest(c);
-    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
-  }
-
   const body = await c.req.json<{ key: string }>().catch(() => null);
   if (!body?.key) return c.json({ error: "key is required" }, 400);
+
+  const projectId = sourceFileProject(body.key);
+  if (!projectId) return c.json({ error: "Invalid key: must be a source-file object" }, 400);
+  // The file as stored, whatever the data source's own rules hide: editing the source is needed.
+  const access = await mayUseSourceFile(c, projectId, "source.edit");
+  if (!access.ok) return c.json({ error: access.error }, access.status);
 
   const aws = r2S3Client(c.env);
   const url = `${r2EndpointBase(c.env)}/${bucketName(c.env)}/${encodeURI(body.key)}?X-Amz-Expires=${DOWNLOAD_URL_TTL_SECONDS}`;
@@ -312,28 +349,19 @@ sourceUploadRouter.post("/signed-get", async (c) => {
  *
  * Auth: same dual mode as signed-get —
  *   (a) internal service token via X-SA-Service-Token (backend → worker), or
- *   (b) a normal Bearer JWT.
+ *   (b) a Bearer JWT of someone who may delete the file's project's data sources.
  *
  * Body: { key }
  * Returns: { deleted: true }   (idempotent — succeeds even if the key is gone)
  */
 sourceUploadRouter.post("/delete", async (c) => {
-  const serviceToken = c.req.header("X-SA-Service-Token");
-  const isService = !!serviceToken && serviceToken === c.env.SA_INTERNAL_SERVICE_TOKEN;
-
-  if (!isService) {
-    const auth = await authenticateRequest(c);
-    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
-  }
-
   const body = await c.req.json<{ key: string }>().catch(() => null);
   if (!body?.key) return c.json({ error: "key is required" }, 400);
 
-  // Confine deletion to source-file objects so a stray key can't target
-  // arbitrary objects in the bucket.
-  if (!body.key.startsWith("sources/")) {
-    return c.json({ error: "Invalid key: must be a source-file object" }, 400);
-  }
+  const projectId = sourceFileProject(body.key);
+  if (!projectId) return c.json({ error: "Invalid key: must be a source-file object" }, 400);
+  const access = await mayUseSourceFile(c, projectId, "source.delete");
+  if (!access.ok) return c.json({ error: access.error }, access.status);
 
   try {
     await c.env.R2_SOURCE_FILES.delete(body.key);

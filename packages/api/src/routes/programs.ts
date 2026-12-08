@@ -1,63 +1,117 @@
 /**
  * The program catalogue of one project.
  *
- * Two callers. Engines, with the internal service token, list what to run and
+ * Two callers. Engines (lib/engine-auth.ts) list what to run and
  * fetch signed download links. Admins (and the publish CLI, which also carries
  * the service token) register builds, complete uploads, publish, unpublish and
  * pin. Archive bytes go through the worker's R2 binding (small files; R2
  * verifies the sha256 on upload), so no S3 token scope is involved.
+ *
+ * A program belongs to whoever first uploads it. Publishing lets the whole project use it; with
+ * no published build it is private. Who may see, publish and share it: programActions
+ * (lib/access/rules.ts). It is shared like everything else (routes/access.ts).
  */
 import { Hono } from "hono";
 import { and, desc, eq } from "drizzle-orm";
 import { projectPrograms, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authenticateRequest } from "../middleware/auth";
-import { projectPermissionsIn } from "../lib/project-roles";
+import { can, signsIn, type Caller as AccessCaller } from "../lib/access";
+import { ownerNames } from "../lib/owner-names";
+import { roleAndPermissions } from "../lib/permissions";
+import { projectPermissionsIn, projectsOwnedBy } from "../lib/project-roles";
 import type { AppContext } from "../lib/project-access";
 import { adminView, builtKey, currentRows, draftsFor, engineView, parseRegistration, pinPlan, pinsOf, publishPlan, removePlan, sourceKey, unpublishPlan, type FlagChanges } from "../lib/programs/catalogue";
+import { claimProgram, programsAccess, type ProgramAccess } from "../lib/programs/access";
 import { notifyPrograms } from "../lib/programs/notify";
 import { projectAllowed } from "../lib/project-scope";
+import { engineFor } from "../lib/engine-auth";
 
 const router = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-type Caller = { kind: "service"; who: string } | { kind: "user"; userId: string; email: string; role: AppVariables["userRole"]; orgId: string | null };
+type Caller = { kind: "service"; who: string } | { kind: "user"; email: string; access: AccessCaller; tokenSource?: AppVariables["tokenSource"] };
 
-function hasServiceToken(c: AppContext): boolean {
-  const token = c.req.header("X-SA-Service-Token");
-  return Boolean(token) && token === c.env.SA_INTERNAL_SERVICE_TOKEN;
+type Checked = { ok: true; caller: Caller; orgId: string } | { ok: false; status: 401 | 403 | 404 | 503; error: string };
+type Project = { id: string; orgId: string };
+type Person = {
+  userId: string; role: AppVariables["userRole"]; roleId: string | null; orgId: string | null; orgRole: string; projectScope: string;
+  permissions: readonly string[]; tokenSource?: AppVariables["tokenSource"];
+};
+
+/** A person in the project: of its org, with it in their scope, and holding program.publish when `adminOnly`. */
+export async function checkPerson(db: AppContext["var"]["db"], project: Project, person: Person, opts: { adminOnly: boolean }): Promise<Checked> {
+  if (person.role !== "super_admin" && person.orgId !== project.orgId) return { ok: false, status: 403, error: "Not permitted for this project" };
+  const access: AccessCaller = {
+    userId: person.userId, userRole: person.role, roleId: person.roleId, orgId: person.orgId, orgRole: person.orgRole,
+    projectScope: person.projectScope, permissions: person.permissions,
+  };
+  // Project scope (lib/project-scope.ts): a project outside it is closed to them.
+  if (!(await projectAllowed(db, access, project.id))) return { ok: false, status: 403, error: "Not permitted for this project" };
+  const permissions = (await projectPermissionsIn(db, {
+    userId: person.userId, orgRole: person.orgRole, orgPermissions: person.permissions,
+  }, [project.id])).get(project.id) ?? [];
+  if (opts.adminOnly && !permissions.includes("program.publish")) {
+    return { ok: false, status: 403, error: "Forbidden: requires program.publish in this project" };
+  }
+  const [[u], owned] = await Promise.all([
+    db.select({ email: users.email }).from(users).where(eq(users.id, person.userId)).limit(1),
+    projectsOwnedBy(db, person.userId, [project.id]),
+  ]);
+  access.projectPermissions = new Map([[project.id, permissions]]);
+  if (signsIn(access)) access.ownsProjects = owned;
+  return { ok: true, caller: { kind: "user", email: u?.email ?? person.userId, access, tokenSource: person.tokenSource }, orgId: project.orgId };
+}
+
+/** Whoever an engine acts for (`sa push`, the Access panel): held to the same rules as if they asked themselves. */
+async function checkUser(db: AppContext["var"]["db"], project: Project, userId: string, opts: { adminOnly: boolean }): Promise<Checked> {
+  const [u] = await db.select({ role: users.role, roleId: users.roleId, orgId: users.orgId, projectScope: users.projectScope, isActive: users.isActive })
+    .from(users).where(eq(users.id, userId)).limit(1);
+  if (!u?.isActive) return { ok: false, status: 403, error: "Not an active user" };
+  const access = await roleAndPermissions(db, { id: userId, role: u.role, roleId: u.roleId });
+  return checkPerson(db, project, { userId, role: u.role, roleId: u.roleId, orgId: u.orgId, projectScope: u.projectScope, ...access }, opts);
 }
 
 /**
- * Service token, or a signed-in user of the project's org. `adminOnly` routes
- * (register, upload, publish, unpublish, pin) need the programs.publish permission.
+ * The project's engine, or a signed-in user of the project's org. `adminOnly` routes
+ * (register, upload, download the source) need the program.publish permission. Publishing
+ * doesn't: that is decided per program.
  */
-async function caller(c: AppContext, projectId: string, opts: { adminOnly: boolean }): Promise<{ ok: true; caller: Caller; orgId: string } | { ok: false; status: 401 | 403 | 404; error: string }> {
+async function caller(c: AppContext, projectId: string, opts: { adminOnly: boolean }): Promise<Checked> {
   if (!UUID.test(projectId)) return { ok: false, status: 404, error: "Project not found" };
   const db = c.get("db");
   const [project] = await db.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, projectId)).limit(1);
   if (!project) return { ok: false, status: 404, error: "Project not found" };
-  if (hasServiceToken(c)) return { ok: true, caller: { kind: "service", who: c.req.header("X-SA-Actor") ?? "service" }, orgId: project.orgId };
+  const engine = await engineFor(c, projectId);
+  if (engine) return engine.ok ? { ok: true, caller: { kind: "service", who: c.req.header("X-SA-Actor") ?? "service" }, orgId: project.orgId } : engine;
   const auth = await authenticateRequest(c as any);
   if (!auth.ok) return { ok: false, status: 401, error: auth.error };
-  if (auth.role !== "super_admin" && auth.orgId !== project.orgId) return { ok: false, status: 403, error: "Not permitted for this project" };
-  // Project scope (lib/project-scope.ts): a project outside it is closed to them.
-  if (!(await projectAllowed(db, { userId: auth.userId, userRole: auth.role, orgRole: auth.orgRole, projectScope: auth.projectScope }, projectId))) {
-    return { ok: false, status: 403, error: "Not permitted for this project" };
-  }
-  if (opts.adminOnly) {
-    // Publishing is the caller's role in this project (lib/project-roles.ts).
-    const held = (await projectPermissionsIn(db, {
-      userId: auth.userId, orgRole: auth.orgRole, orgPermissions: auth.permissions,
-    }, [projectId])).get(projectId) ?? [];
-    if (!held.includes("program.publish")) return { ok: false, status: 403, error: "Forbidden: requires program.publish in this project" };
-  }
-  const [u] = await db.select({ email: users.email }).from(users).where(eq(users.id, auth.userId)).limit(1);
-  return { ok: true, caller: { kind: "user", userId: auth.userId, email: u?.email ?? auth.userId, role: auth.role, orgId: auth.orgId }, orgId: project.orgId };
+  return checkPerson(db, { id: projectId, orgId: project.orgId }, auth, opts);
 }
 
 function actor(k: Caller): string { return k.kind === "user" ? k.email : k.who; }
+
+/** What the rules decide from; null for the service token, which may do everything. */
+const accessCaller = (k: Caller): AccessCaller | null => (k.kind === "user" ? k.access : null);
+
+const REFUSED = {
+  create: "Only this program's owner and the project's owner can upload a new version of it",
+  edit: "You can't publish or unpublish this program. Its owner can let you.",
+  share: "You can't change who can use this program. Its owner can let you.",
+} as const;
+
+/** Why the caller may not do this with a program, or null. Someone else's private one is simply not there. */
+function refusal(p: ProgramAccess, action: keyof typeof REFUSED): { error: string; status: 403 | 404 } | null {
+  if (!can(p, "view")) return { error: "Program not found", status: 404 };
+  return can(p, action) ? null : { error: REFUSED[action], status: 403 };
+}
+
+/** Every build of one program, and what the caller may do with it. */
+async function programOf(db: AppContext["var"]["db"], k: Caller, projectId: string, name: string) {
+  const builds = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, name)));
+  return { builds, ...(await programsAccess(db, accessCaller(k), projectId, builds, name))(name) };
+}
 
 function runLater(c: AppContext, p: Promise<unknown>): void {
   try { c.executionCtx.waitUntil(p); } catch { void p; }
@@ -85,17 +139,37 @@ router.get("/", async (c) => {
   // The pointer on the row decides what runs; `pins` is derived for callers that still read the old map.
   const pins = pinsOf(rows);
   if (who.caller.kind === "service" || c.req.query("view") === "engine") {
-    // The engine view: what to run, plus the creator's drafts when asked for.
-    const creatorId = c.req.query("drafts") ?? undefined;
+    // The engine view: what to run, plus the creator's drafts when asked for. A signed-in person gets only their own.
+    const creatorId = c.req.query("drafts") ?? "";
+    const allowed = UUID.test(creatorId) && (who.caller.kind === "service" || creatorId === who.caller.access.userId);
     const live = currentRows(rows);
-    const drafts = draftsFor(rows, UUID.test(creatorId ?? "") ? creatorId : undefined);
+    const drafts = draftsFor(rows, allowed ? creatorId : undefined);
     return c.json({ pins, programs: [...live.map((r) => engineView(r)), ...drafts.map((r) => engineView(r, true))] });
   }
   const live = new Set(currentRows(rows).map((r) => r.id));
+  const accessTo = await programsAccess(db, accessCaller(who.caller), projectId, rows);
+  const visible = rows.map((r) => ({ r, access: accessTo(r.name) })).filter(({ access }) => can(access, "view"));
+  const names = await ownerNames(db, visible.map(({ access }) => access.object?.ownerId ?? null));
   return c.json({
     pins,
-    programs: rows.map((r) => adminView(r, live.has(r.id))),
+    programs: visible.map(({ r, access }) => {
+      const ownerId = access.object?.ownerId ?? null;
+      return { ...adminView(r, live.has(r.id)), private: access.private, actions: access.actions, ownerId, ownerName: names.get(ownerId ?? "") ?? null };
+    }),
   });
+});
+
+/** The engine asks before someone reads or changes who may use a program: the rules it applies are kept there. */
+router.get("/:name/access", async (c) => {
+  const projectId = c.req.param("projectId")!;
+  const who = await caller(c, projectId, { adminOnly: false });
+  if (!who.ok) return c.json({ error: who.error }, who.status);
+  if (who.caller.kind !== "service") return c.json({ error: "For engines only" }, 403);
+  const userId = c.req.query("user") ?? "";
+  if (!UUID.test(userId)) return c.json({ error: "user is required" }, 400);
+  const db = c.get("db");
+  const person = await checkUser(db, { id: projectId, orgId: who.orgId }, userId, { adminOnly: false });
+  return c.json({ allowed: person.ok && can(await programOf(db, person.caller, projectId, c.req.param("name")), "share") });
 });
 
 /* ------------------------------ register + complete ------------------------------ */
@@ -109,8 +183,19 @@ router.post("/register", async (c) => {
   const r = parsed.value;
   const db = c.get("db");
 
-  const [dup] = await db.select({ id: projectPrograms.id, hash: projectPrograms.hash, status: projectPrograms.status })
-    .from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, r.name), eq(projectPrograms.version, r.version))).limit(1);
+  const uploader = who.caller.kind === "service" && r.creatorId ? await checkUser(db, { id: projectId, orgId: who.orgId }, r.creatorId, { adminOnly: true }) : who;
+  if (!uploader.ok) return c.json({ error: uploader.error }, uploader.status);
+  const creatorId = uploader.caller.kind === "user" ? uploader.caller.access.userId : null;
+  let program = await programOf(db, uploader.caller, projectId, r.name);
+  // A new name belongs to whoever uploads it first; read back, as someone else may have just taken it.
+  if (!program.builds.length && !program.object && creatorId) {
+    await claimProgram(db, { orgId: who.orgId, projectId, name: r.name, ownerId: creatorId });
+    program = await programOf(db, uploader.caller, projectId, r.name);
+  }
+  const refused = refusal(program, "create");
+  if (refused?.status === 404) return c.json({ error: `The name "${r.name}" is already taken. Choose another one.` }, 409);
+  if (refused) return c.json({ error: refused.error }, refused.status);
+  const dup = program.builds.find((b) => b.version === r.version);
   // A finished build is immutable under its version; one that never uploaded can be replaced.
   if (dup && dup.status !== "pending" && dup.hash !== r.hash) return c.json({ error: `${r.name}@${r.version} is already registered with a different hash; bump the version` }, 409);
   if (dup && dup.status === "ready") return c.json({ error: `${r.name}@${r.version} is already uploaded`, id: dup.id }, 409);
@@ -120,7 +205,7 @@ router.post("/register", async (c) => {
   const values = {
     projectId, name: r.name, version: r.version, hash: r.hash, bytes: r.bytes, commit: r.commit ?? "", builtBy: r.builtBy ?? actor(who.caller),
     notes: r.notes ?? null, manifest: r.manifest, status: "pending", key, sourceKey: sKey, sourceHash: r.sourceHash ?? null, sourceBytes: r.sourceBytes ?? null,
-    creatorId: who.caller.kind === "user" ? who.caller.userId : (r.creatorId ?? null), uploadedAt: new Date(),
+    creatorId, uploadedAt: new Date(),
   };
   const [row] = dup
     ? await db.update(projectPrograms).set(values).where(eq(projectPrograms.id, dup.id)).returning({ id: projectPrograms.id })
@@ -143,6 +228,8 @@ async function putArchive(c: AppContext, source: boolean) {
   const db = c.get("db");
   const [row] = await db.select().from(projectPrograms).where(and(eq(projectPrograms.id, id), eq(projectPrograms.projectId, projectId))).limit(1);
   if (!row || !row.key) return c.json({ error: "Program not found" }, 404);
+  const refused = refusal(await programOf(db, who.caller, projectId, row.name), "create");
+  if (refused) return c.json({ error: refused.error }, refused.status);
   if (row.status === "ready" && row.publishedAt) return c.json({ error: "A published build cannot be replaced; bump the version" }, 409);
   const key = source ? row.sourceKey : row.key;
   const hash = source ? row.sourceHash : row.hash;
@@ -177,22 +264,27 @@ router.put("/:id/source", (c) => putArchive(c, true));
 
 async function setPublished(c: AppContext, projish: boolean) {
   const projectId = c.req.param("projectId")!;
-  const who = await caller(c, projectId, { adminOnly: true });
+  const who = await caller(c, projectId, { adminOnly: false });
   if (!who.ok) return c.json({ error: who.error }, who.status);
   const id = c.req.param("id") ?? "";
   if (!UUID.test(id)) return c.json({ error: "Program not found" }, 404);
   const db = c.get("db");
   const [row] = await db.select().from(projectPrograms).where(and(eq(projectPrograms.id, id), eq(projectPrograms.projectId, projectId))).limit(1);
   if (!row) return c.json({ error: "Program not found" }, 404);
-  const siblings = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, row.name)));
+  const program = await programOf(db, who.caller, projectId, row.name);
+  const refused = refusal(program, "edit");
+  if (refused) return c.json({ error: refused.error }, refused.status);
+  const siblings = program.builds;
   let current = false;
   if (projish) {
-    if (row.status !== "ready") return c.json({ error: "The archive has not been uploaded yet" }, 409);
+    // An unpublished build can be published again: its archive is still in storage.
+    const uploaded = row.status === "ready" || (row.status === "unpublished" && row.key !== null && Boolean(await c.env.PROGRAMS.head(row.key)));
+    if (!uploaded) return c.json({ error: "The archive has not been uploaded yet" }, 409);
     const body = await c.req.json<{ notes?: unknown }>().catch(() => ({} as { notes?: unknown }));
     const notes = typeof body?.notes === "string" ? body.notes.slice(0, 4000) : row.notes;
     const publishedAt = new Date();
     const plan = publishPlan(siblings.map((s) => (s.id === id ? { ...s, status: "ready", publishedAt } : s)), id);
-    await db.update(projectPrograms).set({ publishedAt, publishedBy: actor(who.caller), notes }).where(eq(projectPrograms.id, id));
+    await db.update(projectPrograms).set({ status: "ready", publishedAt, publishedBy: actor(who.caller), notes }).where(eq(projectPrograms.id, id));
     await applyFlags(db, plan.changes);
     current = plan.becameCurrent;
   } else {
@@ -209,14 +301,17 @@ router.post("/:id/unpublish", (c) => setPublished(c, false));
 /** Remove a program from the project: every published build of the name is unpublished in one go. */
 router.post("/remove", async (c) => {
   const projectId = c.req.param("projectId")!;
-  const who = await caller(c, projectId, { adminOnly: true });
+  const who = await caller(c, projectId, { adminOnly: false });
   if (!who.ok) return c.json({ error: who.error }, who.status);
   const body = await c.req.json<{ name?: unknown }>().catch(() => null);
   const name = typeof body?.name === "string" ? body.name : "";
   if (!name) return c.json({ error: "name is required" }, 400);
   const db = c.get("db");
-  const mine = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, name)));
-  if (!mine.length) return c.json({ error: "Program not found" }, 404);
+  const program = await programOf(db, who.caller, projectId, name);
+  if (!program.builds.length) return c.json({ error: "Program not found" }, 404);
+  const refused = refusal(program, "edit");
+  if (refused) return c.json({ error: refused.error }, refused.status);
+  const mine = program.builds;
   const plan = removePlan(mine, name);
   for (const id of plan.ids) {
     await db.update(projectPrograms).set({ publishedAt: null, publishedBy: null, status: "unpublished" }).where(eq(projectPrograms.id, id));
@@ -228,14 +323,17 @@ router.post("/remove", async (c) => {
 
 router.post("/pin", async (c) => {
   const projectId = c.req.param("projectId")!;
-  const who = await caller(c, projectId, { adminOnly: true });
+  const who = await caller(c, projectId, { adminOnly: false });
   if (!who.ok) return c.json({ error: who.error }, who.status);
   // Pin by hash (the build's identity); `version` is accepted for older callers and resolved to the row's hash.
   const body = await c.req.json<{ name?: unknown; hash?: unknown; version?: unknown }>().catch(() => null);
   const name = typeof body?.name === "string" ? body.name : "";
   if (!name) return c.json({ error: "name and hash (or null to unpin) are required" }, 400);
   const db = c.get("db");
-  const mine = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.name, name)));
+  const program = await programOf(db, who.caller, projectId, name);
+  const refused = refusal(program, "edit");
+  if (refused) return c.json({ error: refused.error }, refused.status);
+  const mine = program.builds;
   let hash: string | null | undefined;
   if (body?.hash === null || body?.version === null) hash = null;
   else if (typeof body?.hash === "string") hash = body.hash.toLowerCase();
@@ -260,6 +358,7 @@ router.get("/:hash/download", async (c) => {
   const db = c.get("db");
   const [row] = await db.select().from(projectPrograms).where(and(eq(projectPrograms.projectId, projectId), eq(projectPrograms.hash, hash))).limit(1);
   if (!row || row.status === "pending") return c.json({ error: "No such program build" }, 404);
+  if (!can(await programOf(db, who.caller, projectId, row.name), "view")) return c.json({ error: "No such program build" }, 404);
   // Engines get live and draft builds only; a retracted build must not be re-fetched.
   if (who.caller.kind === "service" && row.status === "unpublished") return c.json({ error: "This build is unpublished" }, 410);
   const key = source ? row.sourceKey : row.key;

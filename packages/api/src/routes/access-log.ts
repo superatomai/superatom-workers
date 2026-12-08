@@ -116,9 +116,10 @@ async function targetsOf(db: Database, rows: LogRow[]): Promise<Map<string, Targ
   ]);
 
   // A data source lives in its project's engine; SA-API knows only its id, which stands for its name.
+  // A program is known by its name.
   const objectName = (o: ObjectRow): string | null => {
     if (o.type === "project") return names.get(o.refId) ?? null;
-    if (o.type === "source") return o.refId.slice((o.projectId?.length ?? 0) + 1);
+    if (o.type === "source" || o.type === "program") return o.refId.slice((o.projectId?.length ?? 0) + 1);
     return appNames.get(o.refId) ?? null;
   };
 
