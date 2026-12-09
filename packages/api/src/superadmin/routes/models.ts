@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { asc, eq } from "drizzle-orm";
 import { aiModels } from "../../db/schema";
+import { modelCatalog } from "../../lib/model-catalog";
 import type { Env } from "../../types";
 import type { SuperAdminVariables } from "../types";
 
@@ -8,6 +9,16 @@ import type { SuperAdminVariables } from "../types";
 const models = new Hono<{ Bindings: Env; Variables: SuperAdminVariables }>();
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
+
+/** The latest two versions of each model line from OpenAI, Anthropic, Google and DeepSeek, to pick from when adding one. */
+models.get("/catalog", async (c) => {
+  try {
+    return c.json({ models: await modelCatalog() });
+  } catch (err) {
+    console.warn("[models] catalog could not be read:", (err as Error)?.message ?? err);
+    return c.json({ error: "The list of models could not be read from OpenRouter just now. Type the name instead." }, 502);
+  }
+});
 
 models.get("/", async (c) => {
   const rows = await c.var.db.select().from(aiModels).orderBy(asc(aiModels.label));
