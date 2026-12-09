@@ -47,6 +47,8 @@ export type AccessAction =
   | "secret.program_removed"
   | "model.user_set"
   | "model.user_cleared"
+  | "feature.set"
+  | "feature.cleared"
   | "access.refused";
 
 export type AccessEntry = {

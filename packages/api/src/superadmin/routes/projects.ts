@@ -12,6 +12,7 @@ import { branchExists } from "../../install/lib";
 import { projectReleases } from "../../db/schema";
 import { aiKeyError, saveAiKey } from "../../lib/project-ai-key";
 import { notifyPrograms } from "../../lib/programs/notify";
+import { changeFeatures, engineReport, featuresView } from "../../lib/project-features";
 import { installTokenColumns, status as installTokenStatus } from "./install-tokens";
 
 type Vars = SuperAdminVariables & { org: { id: string; slug: string } };
@@ -403,6 +404,35 @@ orgProjects.put("/:projectId/model", async (c) => {
   const told = notifyPrograms(c.env, project.id);
   try { c.executionCtx.waitUntil(told); } catch { void told; }
   return c.json({ ok: true });
+});
+
+/** GET /api/orgs/:orgId/projects/:projectId/features — every feature, its value for this project, and what the engine has. */
+orgProjects.get("/:projectId/features", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  return c.json(await featuresView(c.var.db, project.id));
+});
+
+/**
+ * PUT /api/orgs/:orgId/projects/:projectId/features { key: value | null } — each a feature on the list; null puts
+ * it back to its default (or the engine's own setting). Refused whole when anything in it is not allowed.
+ */
+orgProjects.put("/:projectId/features", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Send { feature: value }" }, 400);
+  const engine = await engineReport(c.var.db, project.id);
+  const r = await changeFeatures(c.var.db, {
+    projectId: project.id, orgId: c.var.org.id, change: body, by: `superadmin:${c.var.admin.email}`, actorId: null,
+    engineHas: engine?.features ?? null,
+  });
+  if (!r.ok) return c.json({ error: r.error }, 400);
+  if (r.changed.length) {
+    const told = notifyPrograms(c.env, project.id);
+    try { c.executionCtx.waitUntil(told); } catch { void told; }
+  }
+  return c.json({ changed: r.changed, ...(await featuresView(c.var.db, project.id)) });
 });
 
 export default orgProjects;

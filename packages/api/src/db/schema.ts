@@ -254,6 +254,9 @@ export const projects = pgTable(
     answerModel: varchar("answer_model", { length: 100 }),
     // The same for the analytics agent, the one that explores the data in depth; null = the engine's own.
     analyticsModel: varchar("analytics_model", { length: 100 }),
+    // The features (lib/features.ts) this project's engine last said its code has, and when; null = never said.
+    engineFeatures: jsonb("engine_features").$type<string[]>(),
+    engineFeaturesAt: timestamp("engine_features_at", { withTimezone: true }),
     // Per program name, the version to run instead of the newest published one —
     // e.g. { "home": "0.1.0" } rolls home back. A name not listed runs its newest.
     programPins: jsonb("program_pins").$type<Record<string, string>>().notNull().default({}),
@@ -409,6 +412,24 @@ export const aiModels = pgTable("ai_models", {
 });
 
 // A user's own models in one project; each wins over the project's. A row holds at least one.
+/**
+ * A project's features (lib/features.ts) that someone set; a feature not here is at its default, or the engine's
+ * own setting. One row per feature. `setBy` says who: a user's id, or `superadmin:<email>`.
+ */
+export const projectFeatures = pgTable(
+  "project_features",
+  {
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    key: varchar("key", { length: 64 }).notNull(),
+    value: jsonb("value").$type<boolean | string>().notNull(),
+    setBy: varchar("set_by", { length: 320 }),
+    setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.key] })]
+);
+
 export const projectUserModels = pgTable(
   "project_user_models",
   {
