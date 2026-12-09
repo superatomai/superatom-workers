@@ -37,6 +37,7 @@ import releaseRoutes from "./routes/releases";
 import programsRoutes from "./routes/programs";
 import secretsRoutes from "./routes/secrets";
 import engineInfoRoutes from "./routes/engine-info";
+import engineEmailRoutes from "./routes/engine-email";
 import checklistReportsRoutes from "./routes/checklist-reports";
 import emailsRoutes from "./routes/emails";
 import emailMessagesRoutes from "./routes/email-messages";
@@ -165,6 +166,7 @@ app.route("/projects/:projectId/release", releaseRoutes); // release status + th
 app.route("/projects/:projectId/programs", programsRoutes); // program catalogue: engines (service token) and admins
 app.route("/projects/:projectId/secrets", secretsRoutes); // secrets for programs: admins save, the engine reads with its project key
 app.route("/projects/:projectId/engine-info", engineInfoRoutes); // the engine asks which organization it belongs to
+app.route("/projects/:projectId/email", engineEmailRoutes); // the engine has an alert or report link sent
 app.route("/projects", accessRoutes); // roles on a project and its data sources: /projects/:projectId/{grants,sources/:id/grants,access,my-access}
 app.route("/", appsRoutes); // handles /projects/:projectId/apps and /apps/:appId
 app.route("/answer-feedback", answerFeedbackRoutes); // feedback 1: server-to-server (service token auth)
