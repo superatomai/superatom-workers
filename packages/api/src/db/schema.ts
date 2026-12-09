@@ -250,6 +250,8 @@ export const projects = pgTable(
     codeBranch: varchar("code_branch", { length: 255 }).notNull().default("main"),
     // Set to roll back; null means the newest row in project_releases.
     pinnedVersion: varchar("pinned_version", { length: 255 }),
+    // The model that answers this project's chat questions (one of ai_models); null = the engine's own.
+    answerModel: varchar("answer_model", { length: 100 }),
     // Per program name, the version to run instead of the newest published one —
     // e.g. { "home": "0.1.0" } rolls home back. A name not listed runs its newest.
     programPins: jsonb("program_pins").$type<Record<string, string>>().notNull().default({}),
@@ -393,6 +395,33 @@ export const projectAiKeys = pgTable("project_ai_keys", {
   setBy: varchar("set_by", { length: 255 }),
   setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
 });
+
+// The models a project or a user may be given to answer chat questions. One list for the platform,
+// kept by super admins. `id` is the name the engine passes on as it is; only ones the LLM proxy can price.
+export const aiModels = pgTable("ai_models", {
+  id: varchar("id", { length: 100 }).primaryKey(),
+  label: varchar("label", { length: 100 }).notNull(),
+  note: varchar("note", { length: 300 }),
+  enabled: boolean("enabled").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// A user's own answer model in one project; wins over the project's.
+export const projectUserModels = pgTable(
+  "project_user_models",
+  {
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    model: varchar("model", { length: 100 }).notNull(),
+    setBy: uuid("set_by").references(() => users.id, { onDelete: "set null" }),
+    setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.userId] })]
+);
 
 export const projectProgramsRelations = relations(projectPrograms, ({ one }) => ({
   project: one(projects, { fields: [projectPrograms.projectId], references: [projects.id] }),

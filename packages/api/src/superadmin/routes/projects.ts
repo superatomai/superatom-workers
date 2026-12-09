@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
-import { apiKeys, organizations, projectAiKeys, projects } from "../../db/schema";
+import { aiModels, apiKeys, organizations, projectAiKeys, projects } from "../../db/schema";
 import type { Env } from "../../types";
 import type { SuperAdminVariables } from "../types";
 import { DEFAULT_DESIGN_SYSTEM } from "../../routes/projects";
@@ -11,6 +11,7 @@ import { cleanName, codeBranchError, isUniqueViolation, isUuid, projectSlugError
 import { branchExists } from "../../install/lib";
 import { projectReleases } from "../../db/schema";
 import { aiKeyError, saveAiKey } from "../../lib/project-ai-key";
+import { notifyPrograms } from "../../lib/programs/notify";
 
 type Vars = SuperAdminVariables & { org: { id: string; slug: string } };
 
@@ -342,6 +343,31 @@ orgProjects.delete("/:projectId/ai-key", async (c) => {
   if (!project) return c.json({ error: "Project not found" }, 404);
   const gone = await c.var.db.delete(projectAiKeys).where(eq(projectAiKeys.projectId, project.id)).returning({ id: projectAiKeys.projectId });
   if (!gone.length) return c.json({ error: "No AI key is saved for this project." }, 404);
+  return c.json({ ok: true });
+});
+
+/** GET /api/orgs/:orgId/projects/:projectId/model — the model that answers this project's questions, or null. */
+orgProjects.get("/:projectId/model", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const [row] = await c.var.db.select({ model: projects.answerModel }).from(projects).where(eq(projects.id, project.id)).limit(1);
+  return c.json({ model: row?.model ?? null });
+});
+
+/** PUT /api/orgs/:orgId/projects/:projectId/model {model} — one on the platform's list, or null for the engine's own. */
+orgProjects.put("/:projectId/model", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const body = await c.req.json<{ model?: unknown }>().catch(() => null);
+  const model = body?.model;
+  if (model !== null && typeof model !== "string") return c.json({ error: "model must be a model on the list, or null" }, 400);
+  if (model !== null) {
+    const [on] = await c.var.db.select({ id: aiModels.id }).from(aiModels).where(and(eq(aiModels.id, model), eq(aiModels.enabled, true))).limit(1);
+    if (!on) return c.json({ error: "That model is not on the list" }, 400);
+  }
+  await c.var.db.update(projects).set({ answerModel: model }).where(eq(projects.id, project.id));
+  const told = notifyPrograms(c.env, project.id);
+  try { c.executionCtx.waitUntil(told); } catch { void told; }
   return c.json({ ok: true });
 });
 

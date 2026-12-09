@@ -107,6 +107,7 @@ export const PERMISSION_CATALOGUE = [
       { key: "project.view", label: "Open the project", requires: [SIGN_IN] },
       { key: "project.edit", label: "Change the project's name, description and settings", requires: [IN_A_PROJECT] },
       { key: "project.users", label: "Manage this project's users and their roles in it", requires: [IN_A_PROJECT] },
+      { key: "project.models", label: "Choose which AI model answers for each user", requires: [IN_A_PROJECT] },
     ],
   },
   // Data sources are shared resources: role-based, with sharing as its own permission. Writing SQL is

@@ -39,6 +39,7 @@ import secretsRoutes from "./routes/secrets";
 import engineInfoRoutes from "./routes/engine-info";
 import engineEmailRoutes from "./routes/engine-email";
 import engineAiKeyRoutes from "./routes/engine-ai-key";
+import modelsRoutes from "./routes/models";
 import checklistReportsRoutes from "./routes/checklist-reports";
 import emailsRoutes from "./routes/emails";
 import emailMessagesRoutes from "./routes/email-messages";
@@ -169,6 +170,7 @@ app.route("/projects/:projectId/secrets", secretsRoutes); // secrets for program
 app.route("/projects/:projectId/engine-info", engineInfoRoutes); // the engine asks which organization it belongs to
 app.route("/projects/:projectId/email", engineEmailRoutes); // the engine has an alert or report link sent
 app.route("/projects/:projectId/ai-key", engineAiKeyRoutes); // the engine asks for its AI key
+app.route("/projects/:projectId/models", modelsRoutes); // which AI model answers: admins choose per user, the engine reads
 app.route("/projects", accessRoutes); // roles on a project and its data sources: /projects/:projectId/{grants,sources/:id/grants,access,my-access}
 app.route("/", appsRoutes); // handles /projects/:projectId/apps and /apps/:appId
 app.route("/answer-feedback", answerFeedbackRoutes); // feedback 1: server-to-server (service token auth)

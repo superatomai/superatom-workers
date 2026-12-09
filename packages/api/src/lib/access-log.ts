@@ -12,6 +12,7 @@
  *   object.handed_over, object.status_changed,
  *   project.member_added, project.member_removed, project.member_role_changed,
  *   secret.saved, secret.deleted, secret.program_allowed, secret.program_removed (never the value)
+ *   model.user_set, model.user_cleared (the AI model that answers for one user)
  */
 import { accessLog } from "../db/schema";
 import type { Database } from "../db";
@@ -44,6 +45,8 @@ export type AccessAction =
   | "secret.deleted"
   | "secret.program_allowed"
   | "secret.program_removed"
+  | "model.user_set"
+  | "model.user_cleared"
   | "access.refused";
 
 export type AccessEntry = {
