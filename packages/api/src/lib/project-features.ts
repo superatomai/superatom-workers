@@ -3,7 +3,7 @@
  * them (checked against lib/features.ts, logged, and the engine told). Shared by the project route the engine and
  * the admin app read, and the superadmin console's.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { projectFeatures, projects } from "../db/schema";
 import type { Database } from "../db";
 import { FEATURES, applyChange, featureOf, valueOf, type FeatureValue } from "./features";
@@ -42,8 +42,7 @@ export async function recordEngineReport(db: Database, projectId: string, keys: 
 }
 
 /** Everything a page shows: each feature with its definition, its value for the project, who set it, and whether the engine has it. */
-export async function featuresView(db: Database, projectId: string) {
-  const [stored, engine] = await Promise.all([storedFeatures(db, projectId), engineReport(db, projectId)]);
+export function viewOf(stored: Record<string, StoredFeature>, engine: { features: string[]; reportedAt: string } | null) {
   const values = valuesOf(stored);
   return {
     features: FEATURES.map((f) => ({
@@ -56,6 +55,27 @@ export async function featuresView(db: Database, projectId: string) {
     })),
     engine,
   };
+}
+
+export async function featuresView(db: Database, projectId: string) {
+  const [stored, engine] = await Promise.all([storedFeatures(db, projectId), engineReport(db, projectId)]);
+  return viewOf(stored, engine);
+}
+
+/** What is set for many projects at once (the console's one load of every card): one query. */
+export async function storedFeaturesOf(db: Database, projectIds: string[]): Promise<Map<string, Record<string, StoredFeature>>> {
+  const out = new Map<string, Record<string, StoredFeature>>(projectIds.map((id) => [id, {}]));
+  if (!projectIds.length) return out;
+  const rows = await db.select({ projectId: projectFeatures.projectId, key: projectFeatures.key, value: projectFeatures.value, setBy: projectFeatures.setBy, setAt: projectFeatures.setAt })
+    .from(projectFeatures).where(inArray(projectFeatures.projectId, projectIds));
+  for (const r of rows) {
+    if (!featureOf(r.key)) continue;
+    const forProject = out.get(r.projectId);
+    if (forProject) forProject[r.key] = {
+      value: r.value, setBy: r.setBy ?? null, setAt: r.setAt instanceof Date ? r.setAt.toISOString() : String(r.setAt),
+    };
+  }
+  return out;
 }
 
 /**

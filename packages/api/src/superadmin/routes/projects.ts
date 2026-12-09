@@ -12,7 +12,7 @@ import { branchExists } from "../../install/lib";
 import { projectReleases } from "../../db/schema";
 import { aiKeyError, saveAiKey } from "../../lib/project-ai-key";
 import { notifyPrograms } from "../../lib/programs/notify";
-import { changeFeatures, engineReport, featuresView } from "../../lib/project-features";
+import { changeFeatures, engineReport, featuresView, storedFeaturesOf, viewOf } from "../../lib/project-features";
 import { installTokenColumns, status as installTokenStatus } from "./install-tokens";
 
 type Vars = SuperAdminVariables & { org: { id: string; slug: string } };
@@ -89,12 +89,16 @@ orgProjects.get("/", async (c) => {
  */
 orgProjects.get("/details", async (c) => {
   const db = c.var.db;
-  const mine = await db.select({ id: projects.id, model: projects.answerModel, analyticsModel: projects.analyticsModel }).from(projects).where(eq(projects.orgId, c.var.org.id));
+  const mine = await db.select({
+    id: projects.id, model: projects.answerModel, analyticsModel: projects.analyticsModel,
+    engineFeatures: projects.engineFeatures, engineFeaturesAt: projects.engineFeaturesAt,
+  }).from(projects).where(eq(projects.orgId, c.var.org.id));
   const ids = mine.map((p) => p.id);
   if (!ids.length) return c.json({ details: {} });
-  const [keys, tokens] = await Promise.all([
+  const [keys, tokens, features] = await Promise.all([
     db.select({ projectId: projectAiKeys.projectId, last4: projectAiKeys.keyLast4, setBy: projectAiKeys.setBy, setAt: projectAiKeys.setAt }).from(projectAiKeys).where(inArray(projectAiKeys.projectId, ids)),
     db.select(installTokenColumns).from(installTokens).where(inArray(installTokens.projectId, ids)).orderBy(desc(installTokens.createdAt)),
+    storedFeaturesOf(db, ids),
   ]);
   const details: Record<string, unknown> = {};
   for (const p of mine) {
@@ -104,6 +108,9 @@ orgProjects.get("/details", async (c) => {
       model: p.model ?? null,
       analyticsModel: p.analyticsModel ?? null,
       installTokens: tokens.filter((t) => t.projectId === p.id).map(({ projectId: _p, ...t }) => ({ ...t, status: installTokenStatus(t) })),
+      features: viewOf(features.get(p.id) ?? {}, p.engineFeatures
+        ? { features: p.engineFeatures, reportedAt: p.engineFeaturesAt instanceof Date ? p.engineFeaturesAt.toISOString() : String(p.engineFeaturesAt ?? "") }
+        : null),
     };
   }
   return c.json({ details });

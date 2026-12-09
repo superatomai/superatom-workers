@@ -195,6 +195,25 @@ describe("features: the superadmin console", () => {
     assert.deepEqual(rows.access_log.map((x) => x.action), ["feature.set", "feature.cleared"]);
   });
 
+  it("the one load of every card carries each project's features", async () => {
+    const rows = world({
+      projects: [{ id: MINE, orgId: ORG, engineFeatures: ["intent_graph", "intent_learner"], engineFeaturesAt: new Date() }, { id: THEIRS, orgId: ORG }],
+      project_features: [{ projectId: MINE, key: "intent_graph", value: true, setBy: "superadmin:x", setAt: new Date() }],
+    });
+    const app = new Hono<any>();
+    app.use("*", async (c, next) => { c.set("db", fakeDb(rows)); c.set("admin", { id: "sa-1", email: "ops@superatom.invalid", name: "Ops" }); await next(); });
+    app.route("/orgs/:orgId/projects", orgProjects as any);
+    const res = await app.request(`/orgs/${ORG}/projects/details`, {}, ENV);
+    const body = JSON.parse(await res.text()) as any;
+    assert.equal(res.status, 200, JSON.stringify(body));
+    const mine = Object.fromEntries(body.details[MINE].features.features.map((f: any) => [f.key, f]));
+    assert.equal(mine.intent_graph.value, true);
+    assert.equal(mine.intent_graph.inEngine, true);
+    const theirs = Object.fromEntries(body.details[THEIRS].features.features.map((f: any) => [f.key, f]));
+    assert.equal(theirs.intent_graph.value, false, "nothing set: the default");
+    assert.equal(theirs.intent_graph.inEngine, null, "its engine never said");
+  });
+
   it("another organization's project is not found", async () => {
     const rows = world({ projects: [{ id: MINE, orgId: OTHER_ORG }] });
     assert.equal((await console_(rows, "GET")).status, 404);
