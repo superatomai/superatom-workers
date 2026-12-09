@@ -123,7 +123,7 @@ describe("choosing a user's model", () => {
     assert.deepEqual(list.body.models.map((m: any) => m.id), ["gpt-6-luna", "gpt-6-sol"]);
     assert.equal(list.body.projectModel, "gpt-6-luna");
     assert.deepEqual(list.body.users, { [SAM]: "gpt-6-sol" });
-    assert.deepEqual(rows.access_log.map((e) => [e.action, e.subjectId, e.after]), [["model.user_set", SAM, { model: "gpt-6-sol" }]]);
+    assert.deepEqual(rows.access_log.map((e) => [e.action, e.subjectId, e.after]), [["model.user_set", SAM, { model: "gpt-6-sol", kind: "answer" }]]);
   });
 
   it("changes it, and null gives them the project's again", async () => {
@@ -144,6 +144,35 @@ describe("choosing a user's model", () => {
     assert.equal((await choose(rows, "55555555-5555-4555-8555-555555555555", "gpt-6-sol")).status, 404);
     assert.equal((await choose(rows, "not-an-id", "gpt-6-sol")).status, 404);
     assert.equal(rows.project_user_models.length, 0);
+  });
+});
+
+describe("the analytics model", () => {
+  const chooseBoth = async (rows: Rows, body: Record<string, unknown>) => ask(rows, "PUT", `/users/${SAM}`, await signedIn(), body);
+
+  it("is kept apart from the answer model, and each is told to the engine on its own", async () => {
+    const rows = project();
+    assert.equal((await chooseBoth(rows, { analyticsModel: "gpt-6-sol" })).status, 200);
+    let res = await ask(rows, "GET", "/engine", engine(MY_KEY));
+    assert.deepEqual(res.body.users, {});
+    assert.deepEqual(res.body.analyticsUsers, { [SAM]: "gpt-6-sol" });
+    // choosing the answer model leaves the analytics one alone
+    await chooseBoth(rows, { model: "gpt-6-luna" });
+    res = await ask(rows, "GET", "/engine", engine(MY_KEY));
+    assert.deepEqual(res.body.users, { [SAM]: "gpt-6-luna" });
+    assert.deepEqual(res.body.analyticsUsers, { [SAM]: "gpt-6-sol" });
+    assert.deepEqual(rows.access_log.map((e) => [e.action, e.after.kind]), [["model.user_set", "analytics"], ["model.user_set", "answer"]]);
+  });
+
+  it("the row goes only when both are cleared; a model off the list is refused", async () => {
+    const rows = project();
+    await chooseBoth(rows, { model: "gpt-6-sol", analyticsModel: "gpt-6-sol" });
+    await chooseBoth(rows, { model: null });
+    assert.equal(rows.project_user_models.length, 1);
+    await chooseBoth(rows, { analyticsModel: null });
+    assert.equal(rows.project_user_models.length, 0);
+    assert.equal((await chooseBoth(rows, { analyticsModel: "nope" })).status, 400);
+    assert.equal((await chooseBoth(rows, {})).status, 400);
   });
 });
 
@@ -176,7 +205,7 @@ describe("what the engine reads", () => {
     await choose(rows, SAM, "gpt-6-sol");
     const res = await ask(rows, "GET", "/engine", engine(MY_KEY));
     assert.equal(res.status, 200);
-    assert.deepEqual(res.body, { projectModel: "gpt-6-luna", users: { [SAM]: "gpt-6-sol" } });
+    assert.deepEqual(res.body, { projectModel: "gpt-6-luna", users: { [SAM]: "gpt-6-sol" }, projectAnalyticsModel: null, analyticsUsers: {} });
     assert.equal(res.cache, "no-store");
   });
 
@@ -184,7 +213,7 @@ describe("what the engine reads", () => {
     const rows = project();
     rows.project_user_models = [{ projectId: MINE, userId: SAM, model: "retired" }];
     rows.projects[0].answerModel = "retired";
-    assert.deepEqual((await ask(rows, "GET", "/engine", engine(MY_KEY))).body, { projectModel: null, users: {} });
+    assert.deepEqual((await ask(rows, "GET", "/engine", engine(MY_KEY))).body, { projectModel: null, users: {}, projectAnalyticsModel: null, analyticsUsers: {} });
   });
 
   it("refuses the shared token, another project's key, a revoked key and no credential", async () => {

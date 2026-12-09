@@ -1,5 +1,6 @@
 /**
- * Which AI model answers a project's chat questions. Mounted at /projects/:projectId/models.
+ * Which AI models answer a project's chat questions: the answer model (the quick agent) and the analytics
+ * model (the agent that explores the data in depth). Mounted at /projects/:projectId/models.
  *
  * People holding project.models in the project choose a model for each user, from the platform's list of
  * models (kept by super admins, which also set the project's own). The project's engine reads the result
@@ -50,9 +51,15 @@ router.get("/", async (c) => {
   const who = await manager(c, projectId);
   if (!who.ok) return c.json({ error: who.error }, who.status);
   const db = c.get("db");
-  const [project] = await db.select({ model: projects.answerModel }).from(projects).where(eq(projects.id, projectId)).limit(1);
-  const set = await db.select({ userId: projectUserModels.userId, model: projectUserModels.model }).from(projectUserModels).where(eq(projectUserModels.projectId, projectId));
-  return c.json({ models: await available(c), projectModel: project?.model ?? null, users: Object.fromEntries(set.map((r) => [r.userId, r.model])) });
+  const [project] = await db.select({ model: projects.answerModel, analytics: projects.analyticsModel }).from(projects).where(eq(projects.id, projectId)).limit(1);
+  const set = await db.select({ userId: projectUserModels.userId, model: projectUserModels.model, analytics: projectUserModels.analyticsModel }).from(projectUserModels).where(eq(projectUserModels.projectId, projectId));
+  return c.json({
+    models: await available(c),
+    projectModel: project?.model ?? null,
+    users: Object.fromEntries(set.flatMap((r) => (r.model ? [[r.userId, r.model]] : []))),
+    projectAnalyticsModel: project?.analytics ?? null,
+    analyticsUsers: Object.fromEntries(set.flatMap((r) => (r.analytics ? [[r.userId, r.analytics]] : []))),
+  });
 });
 
 /** For the project's engine: the project's model and each user's, leaving out any no longer on the list. */
@@ -65,16 +72,25 @@ router.get("/engine", async (c) => {
   if (engine.via !== "key") return c.json({ error: "Needs the project's own key" }, 403);
   const db = c.get("db");
   const on = new Set((await db.select({ id: aiModels.id }).from(aiModels).where(eq(aiModels.enabled, true))).map((m) => m.id));
-  const [project] = await db.select({ model: projects.answerModel }).from(projects).where(eq(projects.id, projectId)).limit(1);
-  const set = await db.select({ userId: projectUserModels.userId, model: projectUserModels.model }).from(projectUserModels).where(eq(projectUserModels.projectId, projectId));
+  const [project] = await db.select({ model: projects.answerModel, analytics: projects.analyticsModel }).from(projects).where(eq(projects.id, projectId)).limit(1);
+  const set = await db.select({ userId: projectUserModels.userId, model: projectUserModels.model, analytics: projectUserModels.analyticsModel }).from(projectUserModels).where(eq(projectUserModels.projectId, projectId));
+  const live = (m: string | null | undefined) => (m && on.has(m) ? m : null);
+  const per = (pick: (r: (typeof set)[number]) => string | null) =>
+    Object.fromEntries(set.flatMap((r) => (live(pick(r)) ? [[r.userId, pick(r)!]] : [])));
   c.header("Cache-Control", "no-store");
+  // projectModel and users are the answer model, as the first engines read them; the analytics ones are added.
   return c.json({
-    projectModel: project?.model && on.has(project.model) ? project.model : null,
-    users: Object.fromEntries(set.filter((r) => on.has(r.model)).map((r) => [r.userId, r.model])),
+    projectModel: live(project?.model),
+    users: per((r) => r.model),
+    projectAnalyticsModel: live(project?.analytics),
+    analyticsUsers: per((r) => r.analytics),
   });
 });
 
-/** { model: "<id on the list>" } to choose one for the user, { model: null } to give them the project's. */
+/**
+ * { model?, analyticsModel? }: each a model on the list to choose it for the user, null to give them the
+ * project's, left out to leave it as it is.
+ */
 router.put("/users/:userId", async (c) => {
   const projectId = c.req.param("projectId")!;
   const who = await manager(c, projectId);
@@ -84,26 +100,48 @@ router.put("/users/:userId", async (c) => {
   const db = c.get("db");
   const [user] = await db.select({ id: users.id, orgId: users.orgId }).from(users).where(eq(users.id, userId)).limit(1);
   if (!user || user.orgId !== who.orgId) return c.json({ error: "User not found" }, 404);
-  const body = await c.req.json<{ model?: unknown }>().catch(() => null);
-  const model = body?.model;
-  if (model !== null && typeof model !== "string") return c.json({ error: "model must be a model on the list, or null" }, 400);
+  const body = await c.req.json<{ model?: unknown; analyticsModel?: unknown }>().catch(() => null);
+  const kinds = [
+    { key: "model", column: "model", label: "answer" },
+    { key: "analyticsModel", column: "analyticsModel", label: "analytics" },
+  ] as const;
+  const change: { model?: string | null; analyticsModel?: string | null } = {};
+  for (const k of kinds) {
+    const value = body?.[k.key];
+    if (value === undefined) continue;
+    if (value !== null && typeof value !== "string") return c.json({ error: `${k.key} must be a model on the list, or null` }, 400);
+    if (value !== null) {
+      const [row] = await db.select({ id: aiModels.id }).from(aiModels).where(and(eq(aiModels.id, value), eq(aiModels.enabled, true))).limit(1);
+      if (!row) return c.json({ error: "That model is not on the list" }, 400);
+    }
+    change[k.column] = value;
+  }
+  if (!Object.keys(change).length) return c.json({ error: "Nothing to change" }, 400);
 
-  if (model === null) {
+  const [there] = await db.select({ model: projectUserModels.model, analytics: projectUserModels.analyticsModel })
+    .from(projectUserModels).where(and(eq(projectUserModels.projectId, projectId), eq(projectUserModels.userId, userId))).limit(1);
+  const next = {
+    model: change.model !== undefined ? change.model : (there?.model ?? null),
+    analyticsModel: change.analyticsModel !== undefined ? change.analyticsModel : (there?.analytics ?? null),
+  };
+  if (!next.model && !next.analyticsModel) {
     await db.delete(projectUserModels).where(and(eq(projectUserModels.projectId, projectId), eq(projectUserModels.userId, userId)));
   } else {
-    const [row] = await db.select({ id: aiModels.id }).from(aiModels).where(and(eq(aiModels.id, model), eq(aiModels.enabled, true))).limit(1);
-    if (!row) return c.json({ error: "That model is not on the list" }, 400);
-    const saved = { model, setBy: who.userId, setAt: new Date() };
+    const saved = { ...next, setBy: who.userId, setAt: new Date() };
     await db.insert(projectUserModels).values({ projectId, userId, ...saved })
       .onConflictDoUpdate({ target: [projectUserModels.projectId, projectUserModels.userId], set: saved });
   }
-  await logAccess(db, {
-    orgId: who.orgId, actorId: actorOf(c), action: model === null ? "model.user_cleared" : "model.user_set",
-    target: { type: "project", id: projectId }, subjectId: userId, after: { model },
-  });
+  // One entry for each kind changed, so the history says which.
+  for (const k of kinds) {
+    if (change[k.column] === undefined) continue;
+    await logAccess(db, {
+      orgId: who.orgId, actorId: actorOf(c), action: change[k.column] === null ? "model.user_cleared" : "model.user_set",
+      target: { type: "project", id: projectId }, subjectId: userId, after: { model: change[k.column], kind: k.label },
+    });
+  }
   const told = notifyPrograms(c.env, projectId);
   try { c.executionCtx.waitUntil(told); } catch { void told; }
-  return c.json({ userId, model });
+  return c.json({ userId, ...next });
 });
 
 export default router;

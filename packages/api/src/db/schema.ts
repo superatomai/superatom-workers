@@ -252,6 +252,8 @@ export const projects = pgTable(
     pinnedVersion: varchar("pinned_version", { length: 255 }),
     // The model that answers this project's chat questions (one of ai_models); null = the engine's own.
     answerModel: varchar("answer_model", { length: 100 }),
+    // The same for the analytics agent, the one that explores the data in depth; null = the engine's own.
+    analyticsModel: varchar("analytics_model", { length: 100 }),
     // Per program name, the version to run instead of the newest published one —
     // e.g. { "home": "0.1.0" } rolls home back. A name not listed runs its newest.
     programPins: jsonb("program_pins").$type<Record<string, string>>().notNull().default({}),
@@ -406,7 +408,7 @@ export const aiModels = pgTable("ai_models", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
-// A user's own answer model in one project; wins over the project's.
+// A user's own models in one project; each wins over the project's. A row holds at least one.
 export const projectUserModels = pgTable(
   "project_user_models",
   {
@@ -416,7 +418,8 @@ export const projectUserModels = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
-    model: varchar("model", { length: 100 }).notNull(),
+    model: varchar("model", { length: 100 }),
+    analyticsModel: varchar("analytics_model", { length: 100 }),
     setBy: uuid("set_by").references(() => users.id, { onDelete: "set null" }),
     setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
   },
