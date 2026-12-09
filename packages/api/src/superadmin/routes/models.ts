@@ -29,10 +29,10 @@ models.post("/", async (c) => {
   return c.json({ ok: true }, 201);
 });
 
-/** { label?, note?, enabled? } — turning one off leaves it out for engines at once; nothing breaks. */
-models.patch("/:id{.+}", async (c) => {
-  const id = c.req.param("id");
-  const body = await c.req.json<{ label?: unknown; note?: unknown; enabled?: unknown }>().catch(() => null);
+/** { id, label?, note?, enabled? } — turning one off leaves it out for engines at once; nothing breaks. The id is in the body: it may hold a "/". */
+models.patch("/", async (c) => {
+  const body = await c.req.json<{ id?: unknown; label?: unknown; note?: unknown; enabled?: unknown }>().catch(() => null);
+  const id = typeof body?.id === "string" ? body.id : "";
   const set: Partial<typeof aiModels.$inferInsert> = {};
   if (body?.label !== undefined) {
     if (typeof body.label !== "string" || !body.label.trim() || body.label.length > 100) return c.json({ error: "label is up to 100 characters" }, 400);
