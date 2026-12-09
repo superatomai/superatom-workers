@@ -23,6 +23,7 @@ import {
 import { isUniqueViolation } from "../superadmin/lib/validate";
 import { parseChecklistReportBody, storeChecklistReport } from "../lib/checklist-reports";
 import engine from "./engine";
+import { saveAiKey } from "../lib/project-ai-key";
 import { mountRegistry } from "./registry";
 
 /**
@@ -268,6 +269,8 @@ install.post("/api/redeem", async (c) => {
   const release = await currentRelease(db, row.projectId, row.pinnedVersion);
   const sha = await latestCommit(c.env);
   const { proxyKey, created } = await issueProxyKey(c.env, clientId, row.llmBudgetCents, !!ownClient);
+  // Kept here too, so an engine can ask for it instead of holding it. Failing to keep it must not fail the install.
+  await saveAiKey(c.env, db, row.projectId, proxyKey, row.createdBy ?? null).catch((err) => console.error("[install] could not save the AI key:", err));
   if (created) {
     await db.update(installTokens).set({ llmClientId: clientId }).where(eq(installTokens.id, row.id));
   }

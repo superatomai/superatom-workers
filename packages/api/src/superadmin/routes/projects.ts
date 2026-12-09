@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
-import { apiKeys, organizations, projects } from "../../db/schema";
+import { apiKeys, organizations, projectAiKeys, projects } from "../../db/schema";
 import type { Env } from "../../types";
 import type { SuperAdminVariables } from "../types";
 import { DEFAULT_DESIGN_SYSTEM } from "../../routes/projects";
@@ -10,6 +10,7 @@ import { assignBaseline, readBaseline } from "../../lib/baseline";
 import { cleanName, codeBranchError, isUniqueViolation, isUuid, projectSlugError } from "../lib/validate";
 import { branchExists } from "../../install/lib";
 import { projectReleases } from "../../db/schema";
+import { aiKeyError, saveAiKey } from "../../lib/project-ai-key";
 
 type Vars = SuperAdminVariables & { org: { id: string; slug: string } };
 
@@ -309,6 +310,38 @@ orgProjects.delete("/:projectId/api-key", async (c) => {
     .where(and(eq(apiKeys.projectId, project.id), eq(apiKeys.isActive, true)))
     .returning({ id: apiKeys.id });
   if (revoked.length === 0) return c.json({ error: "This project has no active API key." }, 404);
+  return c.json({ ok: true });
+});
+
+/** GET /api/orgs/:orgId/projects/:projectId/ai-key — whether one is saved; never the key. */
+orgProjects.get("/:projectId/ai-key", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const [row] = await c.var.db
+    .select({ last4: projectAiKeys.keyLast4, setBy: projectAiKeys.setBy, setAt: projectAiKeys.setAt })
+    .from(projectAiKeys)
+    .where(eq(projectAiKeys.projectId, project.id))
+    .limit(1);
+  return c.json(row ? { set: true, ...row } : { set: false });
+});
+
+/** PUT /api/orgs/:orgId/projects/:projectId/ai-key {key} — save or replace the project's AI key. */
+orgProjects.put("/:projectId/ai-key", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const body = await c.req.json<{ key?: unknown }>().catch(() => null);
+  const bad = aiKeyError(body?.key);
+  if (bad) return c.json({ error: bad }, 400);
+  await saveAiKey(c.env, c.var.db, project.id, body!.key as string, c.var.admin.email);
+  return c.json({ ok: true });
+});
+
+/** DELETE /api/orgs/:orgId/projects/:projectId/ai-key — forget it. */
+orgProjects.delete("/:projectId/ai-key", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const gone = await c.var.db.delete(projectAiKeys).where(eq(projectAiKeys.projectId, project.id)).returning({ id: projectAiKeys.projectId });
+  if (!gone.length) return c.json({ error: "No AI key is saved for this project." }, 404);
   return c.json({ ok: true });
 });
 

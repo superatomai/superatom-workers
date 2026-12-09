@@ -382,6 +382,18 @@ export const projectSecrets = pgTable(
   (table) => [uniqueIndex("project_secrets_name_idx").on(table.projectId, table.name)]
 );
 
+// The AI key a project's engine uses (an `sk-prox-` key at the LLM proxy), so a client server need not
+// hold it. One per project, set by a super admin or when the project is installed. Encrypted.
+export const projectAiKeys = pgTable("project_ai_keys", {
+  projectId: uuid("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  keyEnc: text("key_enc").notNull(),
+  keyLast4: varchar("key_last4", { length: 4 }).notNull(),
+  setBy: varchar("set_by", { length: 255 }),
+  setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const projectProgramsRelations = relations(projectPrograms, ({ one }) => ({
   project: one(projects, { fields: [projectPrograms.projectId], references: [projects.id] }),
 }));
