@@ -175,9 +175,9 @@ describe("features: the superadmin console", () => {
     assert.equal(rows.access_log[0].after.by, "superadmin:ops@superatom.invalid");
   });
 
-  it("refuses the learner without the intent graph, an unknown feature, a wrong value: nothing saved", async () => {
+  it("refuses the learner with the intent graph switched off, an unknown feature, a wrong value: nothing saved", async () => {
     const rows = world();
-    assert.match((await console_(rows, "PUT", { intent_learner: true })).body.error, /needs Intent graph/);
+    assert.match((await console_(rows, "PUT", { intent_graph: false, intent_learner: true })).body.error, /needs Intent graph/);
     assert.match((await console_(rows, "PUT", { nope: true })).body.error, /Unknown feature/);
     assert.match((await console_(rows, "PUT", { intent_graph: "on" })).body.error, /true or false/);
     assert.equal(rows.project_features.length, 0);

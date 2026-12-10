@@ -91,14 +91,21 @@ export function applyChange(
     if (err) return { ok: false, error: err };
     next[key] = value as FeatureValue;
   }
-  // Only what is being switched on needs its dependencies; switching one off never does.
+  // Only what is being switched on needs its dependencies; switching one off never does. A dependency
+  // blocks only when it is switched off here: one not set is the engine's own setting (its .env), which
+  // the platform cannot see, and the engine checks the dependency itself.
   for (const key of keys) {
     const f = featureOf(key)!;
     if (!f.needs?.length || valueOf(key, next) !== true) continue;
-    const off = f.needs.filter((n) => valueOf(n, next) !== true);
+    const off = setOff(f.needs, next);
     if (off.length) return { ok: false, error: `${f.label} needs ${off.map((n) => featureOf(n)?.label ?? n).join(", ")} switched on first` };
   }
   return { ok: true, next, changed: keys.filter((k) => JSON.stringify(stored[k]) !== JSON.stringify(next[k])) };
+}
+
+/** Of these features, the ones switched off on the platform (set, and not on). Unset ones are the engine's to decide. */
+export function setOff(keys: string[], stored: Record<string, FeatureValue>): string[] {
+  return keys.filter((n) => n in stored && stored[n] !== true);
 }
 
 /** The feature keys an engine says its code has (the `x-sa-features` header), well-formed ones, at most 100. */

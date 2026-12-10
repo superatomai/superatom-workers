@@ -6,7 +6,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { projectFeatures, projects } from "../db/schema";
 import type { Database } from "../db";
-import { FEATURES, applyChange, featureOf, valueOf, type FeatureValue } from "./features";
+import { FEATURES, applyChange, featureOf, setOff, valueOf, type FeatureValue } from "./features";
 import { logAccess } from "./access-log";
 
 export interface StoredFeature { value: FeatureValue; setBy: string | null; setAt: string }
@@ -49,8 +49,9 @@ export function viewOf(stored: Record<string, StoredFeature>, engine: { features
       ...f,
       value: valueOf(f.key, values),
       set: stored[f.key] ?? null,
-      // Switched on, but something it needs is off: the engine treats it as off.
-      blockedBy: f.needs?.filter((n) => valueOf(n, values) !== true) ?? [],
+      // Switched on, but something it needs is switched off here: the engine treats it as off. A need left
+      // to the engine's own setting is not counted: the platform cannot see it.
+      blockedBy: setOff(f.needs ?? [], values),
       inEngine: engine ? engine.features.includes(f.key) : null,
     })),
     engine,

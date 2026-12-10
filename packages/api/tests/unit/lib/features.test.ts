@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { FEATURES, applyChange, reportedKeys, valueError, valueOf } from "../../../src/lib/features";
+import { FEATURES, applyChange, reportedKeys, setOff, valueError, valueOf } from "../../../src/lib/features";
+import { viewOf } from "../../../src/lib/project-features";
 
 describe("features: the list and its rules", () => {
   it("every feature is well formed: unique keys, a default of its kind, needs only known switches", () => {
@@ -20,7 +21,9 @@ describe("features: the list and its rules", () => {
   });
 
   it("the learner cannot be on while the intent graph is off; both together is fine; off is always fine", () => {
-    assert.match((applyChange({}, { intent_learner: true }) as any).error, /needs Intent graph/);
+    assert.match((applyChange({ intent_graph: false }, { intent_learner: true }) as any).error, /needs Intent graph/);
+    // The intent graph not set here is the engine's own setting (maybe on in its .env): not a block.
+    assert.ok(applyChange({}, { intent_learner: true }).ok);
     const both = applyChange({}, { intent_graph: true, intent_learner: true });
     assert.ok(both.ok);
     assert.deepEqual(both.ok && both.changed, ["intent_graph", "intent_learner"]);
@@ -43,5 +46,18 @@ describe("features: the list and its rules", () => {
     assert.deepEqual(reportedKeys(" intent_graph, intent_learner ,intent_graph,Bad-Key,"), ["intent_graph", "intent_learner"]);
     assert.equal(reportedKeys(undefined), null);
     assert.deepEqual(reportedKeys(""), []);
+  });
+
+  it("a need blocks only when it is switched off on the platform, not when it is left to the engine", () => {
+    assert.deepEqual(setOff(["intent_graph"], {}), []);
+    assert.deepEqual(setOff(["intent_graph"], { intent_graph: true }), []);
+    assert.deepEqual(setOff(["intent_graph"], { intent_graph: false }), ["intent_graph"]);
+  });
+
+  it("the console's view: the learner blocked only by an intent graph switched off here", () => {
+    const at = { setBy: "superadmin:x", setAt: "2026-12-10T00:00:00Z" };
+    const learner = (stored: Record<string, any>) => viewOf(stored, null).features.find((f) => f.key === "intent_learner")!;
+    assert.deepEqual(learner({ intent_learner: { value: true, ...at } }).blockedBy, []);
+    assert.deepEqual(learner({ intent_graph: { value: false, ...at }, intent_learner: { value: true, ...at } }).blockedBy, ["intent_graph"]);
   });
 });
