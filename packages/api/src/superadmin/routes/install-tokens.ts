@@ -32,7 +32,7 @@ installTokenRoutes.use("*", async (c, next) => {
   return next();
 });
 
-function status(t: { redeemedAt: Date | null; revokedAt: Date | null; expiresAt: Date }) {
+export function status(t: { redeemedAt: Date | null; revokedAt: Date | null; expiresAt: Date }) {
   if (t.redeemedAt) return "redeemed";
   if (t.revokedAt) return "revoked";
   return t.expiresAt.getTime() < Date.now() ? "expired" : "active";
@@ -111,25 +111,29 @@ installTokenRoutes.post("/", async (c) => {
   );
 });
 
+/** What the console shows of a token: never the token itself. */
+export const installTokenColumns = {
+  id: installTokens.id,
+  projectId: installTokens.projectId,
+  installName: installTokens.installName,
+  llmBudgetCents: installTokens.llmBudgetCents,
+  createdBy: installTokens.createdBy,
+  createdAt: installTokens.createdAt,
+  expiresAt: installTokens.expiresAt,
+  redeemedAt: installTokens.redeemedAt,
+  redeemedIp: installTokens.redeemedIp,
+  redeemedCommit: installTokens.redeemedCommit,
+  revokedAt: installTokens.revokedAt,
+};
+
 /** GET — the project's install tokens (never the token itself). */
 installTokenRoutes.get("/", async (c) => {
   const rows = await c.var.db
-    .select({
-      id: installTokens.id,
-      installName: installTokens.installName,
-      llmBudgetCents: installTokens.llmBudgetCents,
-      createdBy: installTokens.createdBy,
-      createdAt: installTokens.createdAt,
-      expiresAt: installTokens.expiresAt,
-      redeemedAt: installTokens.redeemedAt,
-      redeemedIp: installTokens.redeemedIp,
-      redeemedCommit: installTokens.redeemedCommit,
-      revokedAt: installTokens.revokedAt,
-    })
+    .select(installTokenColumns)
     .from(installTokens)
     .where(eq(installTokens.projectId, c.var.project.id))
     .orderBy(desc(installTokens.createdAt));
-  return c.json({ tokens: rows.map((r) => ({ ...r, status: status(r) })) });
+  return c.json({ tokens: rows.map(({ projectId: _p, ...r }) => ({ ...r, status: status(r) })) });
 });
 
 /** DELETE /:tokenId — revoke an unused token. */

@@ -7,8 +7,10 @@ import authRoutes from "./routes/auth";
 import orgRoutes from "./routes/orgs";
 import orgAdminRoutes from "./routes/org-admins";
 import orgProjectRoutes from "./routes/projects";
+import projectSearchRoutes from "./routes/project-search";
 import overviewRoutes from "./routes/overview";
 import installTokenRoutes from "./routes/install-tokens";
+import modelRoutes from "./routes/models";
 
 /**
  * Super-admin console API, served only on SUPERADMIN_HOST under /api.
@@ -29,7 +31,12 @@ superadmin.route("/auth", authRoutes);
 superadmin.use("/orgs", requireSuperAdmin);
 superadmin.use("/orgs/*", requireSuperAdmin);
 superadmin.use("/overview", requireSuperAdmin);
+superadmin.use("/projects", requireSuperAdmin);
+superadmin.use("/models", requireSuperAdmin);
+superadmin.use("/models/*", requireSuperAdmin);
+superadmin.route("/models", modelRoutes);
 superadmin.route("/overview", overviewRoutes);
+superadmin.route("/projects", projectSearchRoutes);
 superadmin.route("/orgs", orgRoutes);
 superadmin.route("/orgs/:orgId/admins", orgAdminRoutes);
 superadmin.route("/orgs/:orgId/projects/:projectId/install-tokens", installTokenRoutes);

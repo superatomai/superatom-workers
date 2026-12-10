@@ -250,6 +250,13 @@ export const projects = pgTable(
     codeBranch: varchar("code_branch", { length: 255 }).notNull().default("main"),
     // Set to roll back; null means the newest row in project_releases.
     pinnedVersion: varchar("pinned_version", { length: 255 }),
+    // The model that answers this project's chat questions (one of ai_models); null = the engine's own.
+    answerModel: varchar("answer_model", { length: 100 }),
+    // The same for the analytics agent, the one that explores the data in depth; null = the engine's own.
+    analyticsModel: varchar("analytics_model", { length: 100 }),
+    // The features (lib/features.ts) this project's engine last said its code has, and when; null = never said.
+    engineFeatures: jsonb("engine_features").$type<string[]>(),
+    engineFeaturesAt: timestamp("engine_features_at", { withTimezone: true }),
     // Per program name, the version to run instead of the newest published one —
     // e.g. { "home": "0.1.0" } rolls home back. A name not listed runs its newest.
     programPins: jsonb("program_pins").$type<Record<string, string>>().notNull().default({}),
@@ -380,6 +387,64 @@ export const projectSecrets = pgTable(
     setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [uniqueIndex("project_secrets_name_idx").on(table.projectId, table.name)]
+);
+
+// The AI key a project's engine uses (an `sk-prox-` key at the LLM proxy), so a client server need not
+// hold it. One per project, set by a super admin or when the project is installed. Encrypted.
+export const projectAiKeys = pgTable("project_ai_keys", {
+  projectId: uuid("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  keyEnc: text("key_enc").notNull(),
+  keyLast4: varchar("key_last4", { length: 4 }).notNull(),
+  setBy: varchar("set_by", { length: 255 }),
+  setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// The models a project or a user may be given to answer chat questions. One list for the platform,
+// kept by super admins. `id` is the name the engine passes on as it is; only ones the LLM proxy can price.
+export const aiModels = pgTable("ai_models", {
+  id: varchar("id", { length: 100 }).primaryKey(),
+  label: varchar("label", { length: 100 }).notNull(),
+  note: varchar("note", { length: 300 }),
+  enabled: boolean("enabled").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// A user's own models in one project; each wins over the project's. A row holds at least one.
+/**
+ * A project's features (lib/features.ts) that someone set; a feature not here is at its default, or the engine's
+ * own setting. One row per feature. `setBy` says who: a user's id, or `superadmin:<email>`.
+ */
+export const projectFeatures = pgTable(
+  "project_features",
+  {
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    key: varchar("key", { length: 64 }).notNull(),
+    value: jsonb("value").$type<boolean | string>().notNull(),
+    setBy: varchar("set_by", { length: 320 }),
+    setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.key] })]
+);
+
+export const projectUserModels = pgTable(
+  "project_user_models",
+  {
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    model: varchar("model", { length: 100 }),
+    analyticsModel: varchar("analytics_model", { length: 100 }),
+    setBy: uuid("set_by").references(() => users.id, { onDelete: "set null" }),
+    setAt: timestamp("set_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.userId] })]
 );
 
 export const projectProgramsRelations = relations(projectPrograms, ({ one }) => ({

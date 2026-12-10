@@ -1,6 +1,6 @@
 import { Hono } from "hono";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
-import { apiKeys, organizations, projects } from "../../db/schema";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { aiModels, apiKeys, installTokens, organizations, projectAiKeys, projects } from "../../db/schema";
 import type { Env } from "../../types";
 import type { SuperAdminVariables } from "../types";
 import { DEFAULT_DESIGN_SYSTEM } from "../../routes/projects";
@@ -10,6 +10,10 @@ import { assignBaseline, readBaseline } from "../../lib/baseline";
 import { cleanName, codeBranchError, isUniqueViolation, isUuid, projectSlugError } from "../lib/validate";
 import { branchExists } from "../../install/lib";
 import { projectReleases } from "../../db/schema";
+import { aiKeyError, saveAiKey } from "../../lib/project-ai-key";
+import { notifyPrograms } from "../../lib/programs/notify";
+import { changeFeatures, engineReport, featuresView, storedFeaturesOf, viewOf } from "../../lib/project-features";
+import { installTokenColumns, status as installTokenStatus } from "./install-tokens";
 
 type Vars = SuperAdminVariables & { org: { id: string; slug: string } };
 
@@ -76,6 +80,40 @@ orgProjects.get("/", async (c) => {
     .where(eq(projects.orgId, c.var.org.id))
     .orderBy(asc(projects.createdAt));
   return c.json({ projects: rows });
+});
+
+/**
+ * GET /api/orgs/:orgId/projects/details — what each project's card shows besides the project itself, for
+ * every project of the org at once: its AI key (never the key), its answer and analytics models, and its
+ * install tokens. One request in place of four per card.
+ */
+orgProjects.get("/details", async (c) => {
+  const db = c.var.db;
+  const mine = await db.select({
+    id: projects.id, model: projects.answerModel, analyticsModel: projects.analyticsModel,
+    engineFeatures: projects.engineFeatures, engineFeaturesAt: projects.engineFeaturesAt,
+  }).from(projects).where(eq(projects.orgId, c.var.org.id));
+  const ids = mine.map((p) => p.id);
+  if (!ids.length) return c.json({ details: {} });
+  const [keys, tokens, features] = await Promise.all([
+    db.select({ projectId: projectAiKeys.projectId, last4: projectAiKeys.keyLast4, setBy: projectAiKeys.setBy, setAt: projectAiKeys.setAt }).from(projectAiKeys).where(inArray(projectAiKeys.projectId, ids)),
+    db.select(installTokenColumns).from(installTokens).where(inArray(installTokens.projectId, ids)).orderBy(desc(installTokens.createdAt)),
+    storedFeaturesOf(db, ids),
+  ]);
+  const details: Record<string, unknown> = {};
+  for (const p of mine) {
+    const key = keys.find((k) => k.projectId === p.id);
+    details[p.id] = {
+      aiKey: key ? { set: true, last4: key.last4, setBy: key.setBy, setAt: key.setAt } : { set: false },
+      model: p.model ?? null,
+      analyticsModel: p.analyticsModel ?? null,
+      installTokens: tokens.filter((t) => t.projectId === p.id).map(({ projectId: _p, ...t }) => ({ ...t, status: installTokenStatus(t) })),
+      features: viewOf(features.get(p.id) ?? {}, p.engineFeatures
+        ? { features: p.engineFeatures, reportedAt: p.engineFeaturesAt instanceof Date ? p.engineFeaturesAt.toISOString() : String(p.engineFeaturesAt ?? "") }
+        : null),
+    };
+  }
+  return c.json({ details });
 });
 
 /** POST /api/orgs/:orgId/projects — { name, slug, description? } */
@@ -310,6 +348,98 @@ orgProjects.delete("/:projectId/api-key", async (c) => {
     .returning({ id: apiKeys.id });
   if (revoked.length === 0) return c.json({ error: "This project has no active API key." }, 404);
   return c.json({ ok: true });
+});
+
+/** GET /api/orgs/:orgId/projects/:projectId/ai-key — whether one is saved; never the key. */
+orgProjects.get("/:projectId/ai-key", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const [row] = await c.var.db
+    .select({ last4: projectAiKeys.keyLast4, setBy: projectAiKeys.setBy, setAt: projectAiKeys.setAt })
+    .from(projectAiKeys)
+    .where(eq(projectAiKeys.projectId, project.id))
+    .limit(1);
+  return c.json(row ? { set: true, ...row } : { set: false });
+});
+
+/** PUT /api/orgs/:orgId/projects/:projectId/ai-key {key} — save or replace the project's AI key. */
+orgProjects.put("/:projectId/ai-key", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const body = await c.req.json<{ key?: unknown }>().catch(() => null);
+  const bad = aiKeyError(body?.key);
+  if (bad) return c.json({ error: bad }, 400);
+  await saveAiKey(c.env, c.var.db, project.id, body!.key as string, c.var.admin.email);
+  return c.json({ ok: true });
+});
+
+/** DELETE /api/orgs/:orgId/projects/:projectId/ai-key — forget it. */
+orgProjects.delete("/:projectId/ai-key", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const gone = await c.var.db.delete(projectAiKeys).where(eq(projectAiKeys.projectId, project.id)).returning({ id: projectAiKeys.projectId });
+  if (!gone.length) return c.json({ error: "No AI key is saved for this project." }, 404);
+  return c.json({ ok: true });
+});
+
+/** GET /api/orgs/:orgId/projects/:projectId/model — the answer and analytics models of this project, or null. */
+orgProjects.get("/:projectId/model", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const [row] = await c.var.db.select({ model: projects.answerModel, analyticsModel: projects.analyticsModel }).from(projects).where(eq(projects.id, project.id)).limit(1);
+  return c.json({ model: row?.model ?? null, analyticsModel: row?.analyticsModel ?? null });
+});
+
+/** PUT /api/orgs/:orgId/projects/:projectId/model {model?, analyticsModel?} — each one on the platform's list, null for the engine's own, left out to keep. */
+orgProjects.put("/:projectId/model", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const body = await c.req.json<{ model?: unknown; analyticsModel?: unknown }>().catch(() => null);
+  const set: { answerModel?: string | null; analyticsModel?: string | null } = {};
+  for (const [key, column] of [["model", "answerModel"], ["analyticsModel", "analyticsModel"]] as const) {
+    const value = body?.[key];
+    if (value === undefined) continue;
+    if (value !== null && typeof value !== "string") return c.json({ error: `${key} must be a model on the list, or null` }, 400);
+    if (value !== null) {
+      const [on] = await c.var.db.select({ id: aiModels.id }).from(aiModels).where(and(eq(aiModels.id, value), eq(aiModels.enabled, true))).limit(1);
+      if (!on) return c.json({ error: "That model is not on the list" }, 400);
+    }
+    set[column] = value;
+  }
+  if (!Object.keys(set).length) return c.json({ error: "Nothing to change" }, 400);
+  await c.var.db.update(projects).set(set).where(eq(projects.id, project.id));
+  const told = notifyPrograms(c.env, project.id);
+  try { c.executionCtx.waitUntil(told); } catch { void told; }
+  return c.json({ ok: true });
+});
+
+/** GET /api/orgs/:orgId/projects/:projectId/features — every feature, its value for this project, and what the engine has. */
+orgProjects.get("/:projectId/features", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  return c.json(await featuresView(c.var.db, project.id));
+});
+
+/**
+ * PUT /api/orgs/:orgId/projects/:projectId/features { key: value | null } — each a feature on the list; null puts
+ * it back to its default (or the engine's own setting). Refused whole when anything in it is not allowed.
+ */
+orgProjects.put("/:projectId/features", async (c) => {
+  const project = await findProject(c, c.req.param("projectId"));
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Send { feature: value }" }, 400);
+  const engine = await engineReport(c.var.db, project.id);
+  const r = await changeFeatures(c.var.db, {
+    projectId: project.id, orgId: c.var.org.id, change: body, by: `superadmin:${c.var.admin.email}`, actorId: null,
+    engineHas: engine?.features ?? null,
+  });
+  if (!r.ok) return c.json({ error: r.error }, 400);
+  if (r.changed.length) {
+    const told = notifyPrograms(c.env, project.id);
+    try { c.executionCtx.waitUntil(told); } catch { void told; }
+  }
+  return c.json({ changed: r.changed, ...(await featuresView(c.var.db, project.id)) });
 });
 
 export default orgProjects;
