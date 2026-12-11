@@ -109,7 +109,8 @@ async function loadCampaign(c: AppContext, orgId: string, id: string) {
     .get("db")
     .select()
     .from(emailCampaigns)
-    .where(and(eq(emailCampaigns.id, id), eq(emailCampaigns.orgId, orgId)));
+    // A report's emails are managed on the report (routes/report-emails.ts).
+    .where(and(eq(emailCampaigns.id, id), eq(emailCampaigns.orgId, orgId), isNull(emailCampaigns.appId)));
   return row;
 }
 
@@ -152,7 +153,7 @@ emails.get("/", async (c) => {
     })
     .from(emailCampaigns)
     .leftJoin(users, eq(users.id, emailCampaigns.createdBy))
-    .where(and(eq(emailCampaigns.orgId, orgId), isNull(emailCampaigns.parentId)))
+    .where(and(eq(emailCampaigns.orgId, orgId), isNull(emailCampaigns.parentId), isNull(emailCampaigns.appId)))
     .orderBy(desc(emailCampaigns.createdAt))
     .limit(200);
   return c.json(

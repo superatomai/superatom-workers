@@ -1693,11 +1693,16 @@ export const emailCampaigns = pgTable(
     apiKeyId: uuid("api_key_id").references((): AnyPgColumn => emailApiKeys.id, { onDelete: "set null" }),
     // The caller's Idempotency-Key; a repeat returns the first call's results.
     idempotencyKey: varchar("idempotency_key", { length: 255 }),
+    // Set: a report's email. The body is the sender's message; title, link and button are added at send.
+    appId: uuid("app_id").references(() => apps.id, { onDelete: "cascade" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     index("email_campaigns_org_idx").on(table.orgId, table.createdAt),
+    // One schedule per report; its runs and send-now rows aren't schedules.
+    uniqueIndex("email_campaigns_app_schedule_idx").on(table.appId).where(sql`${table.parentId} IS NULL AND ${table.schedule} IS NOT NULL`),
+    index("email_campaigns_app_idx").on(table.appId, table.createdAt),
     uniqueIndex("email_campaigns_api_idempotency_idx").on(table.apiKeyId, table.idempotencyKey),
     index("email_campaigns_parent_idx").on(table.parentId, table.createdAt),
     // The cron's "what's due" scan.
