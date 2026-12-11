@@ -33,6 +33,7 @@ import { signObjectUrl } from "./r2-objects";
 import { isRecurring, nextRun, parseSchedule } from "./email-schedule";
 import { buildEmailHtml, type Branding } from "./email-layout";
 import { orgResendKey } from "./email-keys";
+import { reportEmailContent, reportReaders } from "./report-emails";
 
 export const DAILY_ORG_LIMIT = 2000;
 export const ANNOUNCEMENTS = "announcements";
@@ -219,6 +220,13 @@ export function renderCampaign(p: {
   });
 }
 
+/** Why someone doesn't get this send, or null. `readers`: for an app's email, who can open the app now. */
+export function skipReason(r: Pick<Recipient, "userId" | "unsubscribed">, readers: Set<string> | null): string | null {
+  if (r.unsubscribed) return "Unsubscribed";
+  if (readers && !readers.has(r.userId)) return "No access";
+  return null;
+}
+
 /** Public base for unsubscribe links: this worker's own URL. */
 export function unsubscribeUrl(env: Env, token: string): string {
   return `${env.INSTALL_SA_API_URL.replace(/\/+$/, "")}/email/unsubscribe?token=${encodeURIComponent(token)}`;
@@ -321,6 +329,9 @@ export async function processCampaign(env: Env, db: Database, campaignId: string
   if (!key.apiKey || !env.EMAIL_UNSUBSCRIBE_SECRET) {
     return void (await fail("Email sending is not configured (RESEND_API_KEY / EMAIL_UNSUBSCRIBE_SECRET)"));
   }
+  // An app's email (today a report): subject and body built from the app at send time.
+  const appEmail = campaign.appId ? await reportEmailContent(env, db, { ...campaign, appId: campaign.appId }) : null;
+  if (campaign.appId && !appEmail) return void (await fail("Its app was deleted or switched off"));
 
   // First run materialises the recipient list; a resumed run just drains what's pending.
   const [{ n: existing }] = await db
@@ -330,9 +341,11 @@ export async function processCampaign(env: Env, db: Database, campaignId: string
   if (existing === 0) {
     const audience = parseAudience(campaign.audience);
     if (!audience) return void (await fail("Invalid audience"));
-    const recipients = await resolveRecipients(db, orgId, audience, campaign.category);
-    const toSend = recipients.filter((r) => !r.unsubscribed).length;
-    if (toSend === 0) return void (await fail("No recipients"));
+    const resolved = await resolveRecipients(db, orgId, audience, campaign.category);
+    const readers = campaign.appId ? await reportReaders(db, campaign.appId) : null;
+    const recipients = resolved.map((r) => ({ ...r, skip: skipReason(r, readers) }));
+    const toSend = recipients.filter((r) => !r.skip).length;
+    if (toSend === 0) return void (await fail(readers ? "No recipient has access" : "No recipients"));
     const used = await dailyUsage(db, orgId, campaignId);
     if (used + toSend > DAILY_ORG_LIMIT) {
       return void (await fail(`Daily limit reached: ${used} of ${DAILY_ORG_LIMIT} sent in the last 24 hours, this needs ${toSend}`));
@@ -345,8 +358,8 @@ export async function processCampaign(env: Env, db: Database, campaignId: string
             campaignId,
             userId: r.userId,
             email: r.email,
-            status: r.unsubscribed ? "skipped" : "pending",
-            error: r.unsubscribed ? "Unsubscribed" : null,
+            status: r.skip ? "skipped" : "pending",
+            error: r.skip,
           }))
         )
         .onConflictDoNothing();
@@ -372,8 +385,14 @@ export async function processCampaign(env: Env, db: Database, campaignId: string
     return {
       from,
       to: [r.email],
-      subject: campaign.subject,
-      html: renderCampaign({ orgName, branding, campaign, recipientName: r.name, unsubscribeUrl: url }),
+      subject: appEmail?.subject ?? campaign.subject,
+      html: renderCampaign({
+        orgName,
+        branding,
+        campaign: appEmail ? { bodyMarkdown: appEmail.body, bodyFormat: "markdown" } : campaign,
+        recipientName: r.name,
+        unsubscribeUrl: url,
+      }),
       replyTo,
       headers: url ? unsubscribeHeaders(url) : undefined,
       tags: [{ name: "campaign", value: campaignId }],
@@ -483,6 +502,7 @@ async function runRecurring(env: Env, db: Database, campaignId: string, budgetMs
       bodyMarkdown: parent.bodyMarkdown,
       bodyFormat: parent.bodyFormat,
       title: parent.title,
+      appId: parent.appId,
       status: "scheduled",
       scheduledAt: now,
       createdBy: parent.createdBy,

@@ -484,6 +484,13 @@
       "when": 1796826290360,
       "tag": "0068_project_features",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1796998253825,
+      "tag": "0069_sloppy_nomad",
+      "breakpoints": true
     }
   ]
 }

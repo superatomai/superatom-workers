@@ -38,6 +38,7 @@ import programsRoutes from "./routes/programs";
 import secretsRoutes from "./routes/secrets";
 import engineInfoRoutes from "./routes/engine-info";
 import engineEmailRoutes from "./routes/engine-email";
+import reportEmailRoutes from "./routes/report-emails";
 import engineAiKeyRoutes from "./routes/engine-ai-key";
 import modelsRoutes from "./routes/models";
 import featuresRoutes from "./routes/features";
@@ -163,6 +164,7 @@ app.route("/upload", uploadRoutes);
 app.route("/files", filesRoutes); // agent output files (service token) and downloads (user)
 app.route("/parcels", parcelsRoutes); // large websocket payloads: engine project key or user token
 app.route("/my/apps", myAppsRoutes); // must be before appsRoutes (mounted at /) to avoid adminOnly middleware
+app.route("/apps/:appId/email-schedule", reportEmailRoutes); // a report's email schedule, send now, preview
 app.route("/apps", permissionsRoutes); // handles /apps/:appId/permissions
 app.route("/projects/:projectId/graph", graphRoutes); // composition graph (org admins only)
 app.route("/projects/:projectId/release", releaseRoutes); // release status + the Update button (org admins)
