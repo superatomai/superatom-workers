@@ -41,6 +41,7 @@ interface FileConcept {
   kind?: string;
   type?: string | null;
   description?: string | null;
+  icon?: string | null;
   body: string;
   aliases?: string[];
   requires?: string[];
@@ -135,6 +136,7 @@ const conceptSet = {
   returns: sql`excluded.returns`,
   aliases: sql`excluded.aliases`,
   description: sql`excluded.description`,
+  icon: sql`excluded.icon`,
   sourceId: sql`excluded.source_id`,
   originRef: sql`excluded.origin_ref`,
   active: sql`excluded.active`,
@@ -330,6 +332,7 @@ export async function importGraph(q: Q, s: Scope, raw: unknown, mode: ImportMode
       returns: fc.returns ?? {},
       aliases: fc.aliases ?? [],
       description: fc.description ?? null,
+      icon: fc.icon ?? null,
       sourceId: fc.sourceId ?? null,
       originRef: existing?.originRef ?? null,
       active: fc.active ?? true,

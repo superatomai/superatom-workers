@@ -98,6 +98,7 @@ export function conceptFieldsOf(c: ConceptRow): ConceptFields {
     returns: (c.returns ?? {}) as Record<string, unknown>,
     aliases: c.aliases,
     description: c.description,
+    icon: c.icon,
     sourceId: c.sourceId,
     originRef: c.originRef,
     active: c.active,

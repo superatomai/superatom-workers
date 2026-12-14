@@ -178,7 +178,7 @@ describe("viewOnlyFromEveryone: View that switching off \"Available to everyone\
 });
 
 describe("a domain's Access panel (1 Dec: owned like a dashboard)", () => {
-  const domain = graphItem({ object: object({ id: "o-g", type: "domain" }), orgId: ORG, projectId: "p-1" });
+  const domain = graphItem({ object: object({ id: "o-g", type: "domain" }), orgId: ORG, projectId: "p-1", published: true });
   const graphViewer = { projectRole: role("project_viewer", "Viewer") };
 
   it("a Viewer views it through their role (the whole graph is seen), nothing more", () => {
@@ -193,5 +193,11 @@ describe("a domain's Access panel (1 Dec: owned like a dashboard)", () => {
 
   it("its owner: everything", () => {
     assert.deepEqual(accessEntryFor(person({ userId: "u-owner" }), domain).actions, [...OBJECT_ACTIONS]);
+  });
+
+  it("unpublished: the Viewer sees nothing until it's shared with them (14 Dec)", () => {
+    const draft = graphItem({ object: object({ id: "o-g", type: "domain" }), orgId: ORG, projectId: "p-1", published: false });
+    assert.deepEqual(accessEntryFor(person(graphViewer), draft).actions, []);
+    assert.deepEqual(accessEntryFor(person({ ...graphViewer, onItem: on(["view"]), shared: ["view"] }), draft).actions, ["view"]);
   });
 });

@@ -260,6 +260,9 @@ export const projects = pgTable(
     // Per program name, the version to run instead of the newest published one —
     // e.g. { "home": "0.1.0" } rolls home back. A name not listed runs its newest.
     programPins: jsonb("program_pins").$type<Record<string, string>>().notNull().default({}),
+    // +1 on every change to this project's objects, shares or restrictions (a database trigger):
+    // an engine holding an older number fetches the access rules again.
+    accessSeq: bigint("access_seq", { mode: "number" }).notNull().default(0),
     createdBy: uuid("created_by").references(() => users.id, {
       onDelete: "set null",
     }),
@@ -1293,6 +1296,8 @@ export const concepts = pgTable(
     returns: jsonb("returns").default({}).notNull(),
     aliases: text("aliases").array().default(sql`'{}'::text[]`).notNull(),
     description: varchar("description", { length: 240 }),
+    // How it shows in the chat (plug-ins): an Iconify name ("mdi:mail") or SVG code. Null: the default.
+    icon: text("icon"),
     // platform | data_source | knowledge_node | user_question | agent_validated
     origin: varchar("origin", { length: 24 }),
     // The engine's project_sources.id; null = any source. Not an FK (sources live in the engine).

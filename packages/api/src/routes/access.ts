@@ -8,12 +8,14 @@ import {
   can, loadProjectPermissions, projectAccess, signsIn, sourceAccess, sourceLevels, sourceRef, type GraphObjectType,
 } from "../lib/access";
 import { denialRoutes, refuseSdkChange, shareRoutes, withNames, type ShareTarget } from "./permissions";
+// A domain's or concept's project share is its "published" switch (the publish route below), not a share in the list.
 import { accessList, appItem, defaultAppOf, graphItem, personAccess, programItem, projectItem, sourceItem, type ListItem } from "../lib/access-list";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
 import { isBuiltIn } from "../lib/graph/store";
 import { programsAccess } from "../lib/programs/access";
 import { projectsOwnedBy } from "../lib/project-roles";
 import { projectAllowed } from "../lib/project-scope";
+import { notifyAccess } from "../lib/access/notify";
 
 /**
  * Access to a project and to its data sources. Mounted at /projects.
@@ -93,7 +95,7 @@ accessRouter.get("/:projectId/sources/:sourceId/access-list", async (c) => {
 // ═══ A domain, concept or program: shared, restricted and listed like a dashboard ═══
 
 /** A live domain or concept of the project with the caller's actions on it; null when there's none. */
-async function graphItemTarget(c: any): Promise<(ShareTarget & { builtIn: boolean }) | null> {
+async function graphItemTarget(c: any): Promise<(ShareTarget & { builtIn: boolean; published: boolean }) | null> {
   const projectId = c.req.param("projectId");
   const kind = c.req.param("kind") as GraphObjectType;
   const id = Number(c.req.param("itemId"));
@@ -146,6 +148,44 @@ function itemRoutes<T extends ShareTarget>(path: string, notFound: string, find:
 }
 
 itemRoutes("/:projectId/graph-items/:kind/:itemId", "Domain or concept not found", graphItemTarget, graphItem);
+
+/**
+ * POST /projects/:projectId/graph-items/:kind/:itemId/publish — { published }: a domain or concept is
+ * published when it's shared with its whole project (View); unpublished, only its owner and whom it's
+ * shared with see it (14 Dec). Needs Share on it, as sharing does.
+ */
+accessRouter.use("/:projectId/graph-items/:kind/:itemId/publish", authMiddleware);
+accessRouter.post("/:projectId/graph-items/:kind/:itemId/publish", async (c) => {
+  const refused = refuseSdkChange(c);
+  if (refused) return refused;
+  const body = await c.req.json<{ published?: unknown }>().catch(() => ({}) as { published?: unknown });
+  if (typeof body.published !== "boolean") return c.json({ error: "published must be true or false" }, 400);
+  const target = await graphItemTarget(c);
+  if (!target) return c.json({ error: "Domain or concept not found" }, 404);
+  if (!can(target, "share")) {
+    await logRefusal(c, "needs share on this item", { type: "object", id: target.object.id });
+    return c.json({ error: DENIED }, 403);
+  }
+  const db = c.get("db");
+  const who = { principalType: "project", principalId: target.projectId };
+  if (body.published) {
+    const [added] = await db.insert(objectGrants)
+      .values({ objectId: target.object.id, ...who, actions: ["view"], grantedBy: c.get("userId") })
+      .onConflictDoNothing().returning({ id: objectGrants.id });
+    if (added) {
+      await logAccess(db, { orgId: target.orgId, actorId: actorOf(c), action: "grant.added", target: { type: "object", id: target.object.id }, after: { ...who, actions: ["view"] } });
+    }
+  } else {
+    const removed = await db.delete(objectGrants)
+      .where(and(eq(objectGrants.objectId, target.object.id), eq(objectGrants.principalType, "project")))
+      .returning({ id: objectGrants.id });
+    if (removed.length) {
+      await logAccess(db, { orgId: target.orgId, actorId: actorOf(c), action: "grant.removed", target: { type: "object", id: target.object.id }, before: { ...who, actions: ["view"] } });
+    }
+  }
+  await notifyAccess(c.env, target.projectId);
+  return c.json({ published: body.published });
+});
 
 /** A program with an owner, and the caller's actions on it; null when there's none they can see. */
 async function programTarget(c: any): Promise<ShareTarget | null> {

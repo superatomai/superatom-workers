@@ -157,6 +157,14 @@ export async function grantActionsFor(db: Database, caller: Caller, objectIds: s
   return out;
 }
 
+/** Which of these objects are published: shared with their whole project, whoever asks. */
+export async function publishedObjects(db: Database, objectIds: string[]): Promise<Set<string>> {
+  if (!objectIds.length) return new Set();
+  const rows = await db.select({ objectId: objectGrants.objectId }).from(objectGrants)
+    .where(and(inArray(objectGrants.objectId, objectIds), eq(objectGrants.principalType, "project")));
+  return new Set(rows.map((r) => r.objectId));
+}
+
 /** The actions restrictions take from the caller, per object (on the object or its project). */
 export async function deniedActionsFor(db: Database, caller: Caller, objectIds: string[]): Promise<Map<string, ObjectAction[]>> {
   if (!objectIds.length) return new Map();

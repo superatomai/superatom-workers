@@ -15,7 +15,7 @@ import type { Database } from "../../db";
 import { levelForActions, type ObjectAction } from "../object-policy";
 import { allowedProjects, projectAllowed } from "../project-scope";
 import { projectPermissionsIn } from "../project-roles";
-import { deniedActionsFor, ensureAppObjects, ensureGraphObjects, ensureProjectObjects, grantActionsFor, graphItemKey, projectsWithGraphItems, sourceRef, type GraphItemRef } from "./records";
+import { deniedActionsFor, ensureAppObjects, ensureGraphObjects, ensureProjectObjects, grantActionsFor, graphItemKey, projectsWithGraphItems, publishedObjects, sourceRef, type GraphItemRef } from "./records";
 import {
   APP_OBJECT_TYPES, SOURCE_OBJECT, appActions, catalogueActions, graphItemActions, objectActions, sourceActions,
   type AppRow, type Caller, type Level, type ObjectRow,
@@ -171,7 +171,8 @@ export async function accessibleApps(db: Database, caller: Caller, projectId?: s
 
 // ── Domains and concepts ───────────────────────────────────────────────────────
 
-export type GraphItemAccess = { object: ObjectRow; actions: ObjectAction[]; builtIn: boolean };
+/** `published`: shared with its whole project. */
+export type GraphItemAccess = { object: ObjectRow; actions: ObjectAction[]; builtIn: boolean; published: boolean };
 
 /**
  * Whether a domain or concept of this project is shared with the caller, or theirs (1 Dec): that lets
@@ -194,8 +195,9 @@ export async function graphItemsAccess(
   const projectObject = projectObjects.get(scope.projectId);
   // Its own shares and restrictions, and its project's (as for an app).
   const ids = [...[...byKey.values()].map((o) => o.id), ...(projectObject ? [projectObject.id] : [])];
-  const [grants, denied, inScope] = await Promise.all([
+  const [grants, denied, inScope, published] = await Promise.all([
     grantActionsFor(db, caller, ids), deniedActionsFor(db, caller, ids), projectAllowed(db, caller, scope.projectId),
+    publishedObjects(db, [...byKey.values()].map((o) => o.id)),
   ]);
   await loadProjectPermissions(db, caller, [scope.projectId]);
   const who = withOwnedProjects(caller, [projectObject]);
@@ -204,8 +206,9 @@ export async function graphItemsAccess(
   for (const [key, object] of byKey) {
     const builtIn = builtIns.has(key);
     const actions = graphItemActions(who, object,
-      [...(grants.get(object.id) ?? []), ...onProject(grants)], [...(denied.get(object.id) ?? []), ...onProject(denied)], inScope, builtIn);
-    out.set(key, { object, actions, builtIn });
+      [...(grants.get(object.id) ?? []), ...onProject(grants)], [...(denied.get(object.id) ?? []), ...onProject(denied)], inScope, builtIn,
+      published.has(object.id));
+    out.set(key, { object, actions, builtIn, published: published.has(object.id) });
   }
   return out;
 }
