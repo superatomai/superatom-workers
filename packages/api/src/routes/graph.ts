@@ -278,9 +278,13 @@ export function seesItem(r: ItemRef, nodeKinds: Map<number, string>, viewable: S
   return r.entity === "concept" && viewable.has(graphItemKey("concept", r.id));
 }
 
-/** Which of these items the caller sees: Admins all; anyone else as seesItem. Deleted items only Admins. */
-async function itemViewer(c: AppContext, s: Scope, refs: ItemRef[]): Promise<(r: ItemRef) => boolean> {
-  if (await isProjectAdmin(c, s)) return () => true;
+/**
+ * Which of these items the caller sees: Admins all; anyone else as seesItem. Deleted items only Admins.
+ * `strict` (publishing): an Admin too only as their access says (a restriction narrows them), deleted items still.
+ */
+async function itemViewer(c: AppContext, s: Scope, refs: ItemRef[], strict = false): Promise<(r: ItemRef) => boolean> {
+  const admin = await isProjectAdmin(c, s);
+  if (admin && !strict) return () => true;
   const db = c.get("db");
   const idsOf = (entity: string) => [...new Set(refs.filter((r) => r.entity === entity && r.id !== null).map((r) => r.id!))];
   const [nodeIds, conceptIds] = [idsOf("node"), idsOf("concept")];
@@ -297,7 +301,34 @@ async function itemViewer(c: AppContext, s: Scope, refs: ItemRef[]): Promise<(r:
   const access = await actionsOn(c, s, [...nodes.filter((n) => n.kind === "domain").map(domainRef), ...conceptRows.map(conceptRef)]);
   const viewable = new Set([...access].filter(([, a]) => a.actions.includes("view")).map(([key]) => key));
   const nodeKinds = new Map(nodes.map((n) => [n.id, n.kind]));
-  return (r) => seesItem(r, nodeKinds, viewable);
+  const existing = new Set([...nodes.map((n) => `node:${n.id}`), ...conceptRows.map((x) => `concept:${x.id}`)]);
+  // An Admin sees a deleted item's removal: nothing is left to restrict.
+  return (r) => seesItem(r, nodeKinds, viewable) || (admin && r.id !== null && !existing.has(`${r.entity}:${r.id}`));
+}
+
+/** The preview's lists with only what the caller sees, and how many changes they can't. Pure. */
+export function splitSeen<T>(d: { added: T[]; changed: T[]; removed: T[] }, sees: (r: T) => boolean) {
+  const all = [...d.added, ...d.changed, ...d.removed];
+  return {
+    added: d.added.filter(sees),
+    changed: d.changed.filter(sees),
+    removed: d.removed.filter(sees),
+    hidden: all.filter((r) => !sees(r)).length,
+  };
+}
+
+/** Why this caller can't publish: changes in items they can't see. Null: they may. Pure. */
+export function publishBlockedReason(hidden: number): string | null {
+  if (!hidden) return null;
+  return `This draft has ${hidden} change${hidden === 1 ? "" : "s"} in items you can't see. `
+    + "The project's owner, or the owner of those items, has to publish it.";
+}
+
+/** The publish preview as this caller may see it, strict: a restricted Admin doesn't see restricted items. */
+async function previewFor(c: AppContext, s: Scope) {
+  const pending = await pendingChanges(c.get("db"), s);
+  const sees = await itemViewer(c, s, [...pending.added, ...pending.changed, ...pending.removed], true);
+  return { ...pending, ...splitSeen(pending, sees) };
 }
 
 /** A diff or the publish preview, with only the items the caller sees. */
@@ -880,10 +911,7 @@ graphRouter.get(
 /** GET /publish/preview — what publishing now would change; 409 if the graph can't be published. */
 graphRouter.get(
   "/publish/preview",
-  handler(async (c, s) => {
-    const pending = await pendingChanges(c.get("db"), s);
-    return c.json({ ...pending, ...(await onlySeen(c, s, pending)) });
-  }),
+  handler(async (c, s) => c.json(await previewFor(c, s))),
 );
 
 /** POST /discard — put the working copy back to the live release (any admin). Nothing is published. */
@@ -900,6 +928,9 @@ graphRouter.post(
   "/publish",
   handler(async (c, s) => {
     await requireProjectAdmin(c, s);
+    // Publishing sends every change out: not by someone who can't see all of them.
+    const blocked = publishBlockedReason((await previewFor(c, s)).hidden);
+    if (blocked) throw new HttpError(409, blocked);
     const body = await c.req.json().catch(() => ({}) as Record<string, unknown>);
     const notes = typeof (body as { notes?: unknown }).notes === "string" ? ((body as { notes: string }).notes.trim() || null) : null;
     const result = await tx(c, (q) => publish(q, s, notes), "repeatable read");
