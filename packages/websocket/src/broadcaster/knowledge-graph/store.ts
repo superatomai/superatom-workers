@@ -141,7 +141,7 @@ export async function draftItems(db: string, projectId: string, afterSeq: number
 		        CASE WHEN c.deleted_at IS NULL THEN jsonb_build_object(
 		          'name', c.name, 'body', c.body, 'kind', c.kind, 'type', c.type, 'requires', to_jsonb(c.requires),
 		          'returns', c.returns, 'aliases', to_jsonb(c.aliases), 'description', c.description, 'sourceId', c.source_id,
-		          'active', c.active
+		          'active', c.active, 'icon', c.icon
 		        )::text END
 		   FROM concepts c
 		  WHERE c.project_id = $1::uuid AND ${changed('concept', 'c')}`,

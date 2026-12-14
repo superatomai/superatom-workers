@@ -12,6 +12,11 @@ export interface MessageAuthContext {
 	userId: string;
 	orgId?: string;
 	role?: string;
+	/** The user's role in this project and their org role (role ids), which the engine matches access rules on. */
+	projectRoleId?: string;
+	orgRoleId?: string;
+	/** Their project role is the built-in project Admin. */
+	projectAdmin?: boolean;
 	/** Verified data-access config from the users table — see VerifiedSession.config. */
 	config?: unknown;
 	/**
@@ -43,6 +48,9 @@ export type ClientInfo = {
 	userId?: string;
 	orgId?: string;
 	role?: string;
+	projectRoleId?: string;
+	projectAdmin?: boolean;
+	orgRoleId?: string;
 	config?: unknown;
 	configSource?: AccessConfigSource;
 	accessHash?: string;

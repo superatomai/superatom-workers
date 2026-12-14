@@ -408,6 +408,9 @@ export class Broadcaster implements DurableObject {
 				userId: request.headers.get('x-sa-session-user') || null,
 				orgId: request.headers.get('x-sa-session-org') || null,
 				role: request.headers.get('x-sa-session-role') || null,
+				projectRoleId: request.headers.get('x-sa-session-project-role') || null,
+				projectAdmin: request.headers.get('x-sa-session-project-admin') === 'true',
+				orgRoleId: request.headers.get('x-sa-session-org-role') || null,
 				// The verified data-access config, decoded from the base64 header the
 				// worker set. Stored on the attachment (not this.clients) so it
 				// survives hibernation, exactly like userId/role.
@@ -690,6 +693,9 @@ export class Broadcaster implements DurableObject {
 					userId: metadata.userId ?? undefined,
 					orgId: metadata.orgId ?? undefined,
 					role: metadata.role ?? undefined,
+					projectRoleId: metadata.projectRoleId ?? undefined,
+					projectAdmin: metadata.projectAdmin === true,
+					orgRoleId: metadata.orgRoleId ?? undefined,
 					config: metadata.config ?? undefined,
 					configSource: metadata.configSource ?? undefined,
 					accessHash: metadata.accessHash ?? undefined,
@@ -817,6 +823,9 @@ export class Broadcaster implements DurableObject {
 				userId: clientInfo.userId,
 				...(clientInfo.orgId ? { orgId: clientInfo.orgId } : {}),
 				...(clientInfo.role ? { role: clientInfo.role } : {}),
+				...(clientInfo.projectRoleId ? { projectRoleId: clientInfo.projectRoleId } : {}),
+				...(clientInfo.projectAdmin ? { projectAdmin: true } : {}),
+				...(clientInfo.orgRoleId ? { orgRoleId: clientInfo.orgRoleId } : {}),
 				...(clientInfo.config != null ? { config: clientInfo.config } : {}),
 				...(clientInfo.configSource ? { configSource: clientInfo.configSource } : {}),
 				...(clientInfo.accessHash ? { accessHash: clientInfo.accessHash } : {}),
