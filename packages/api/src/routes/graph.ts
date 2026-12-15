@@ -6,6 +6,7 @@ import type { Env, AppVariables } from "../types";
 import { authMiddleware, projectPermissions, requireProjectPermission } from "../middleware/auth";
 import { PROJECT_PERMISSIONS, roleAndPermissions } from "../lib/permissions";
 import { callerOf, graphItemKey, graphItemsAccess, reachesGraphThroughItems, type GraphItemRef } from "../lib/access";
+import { ensureGraphObjects } from "../lib/access/records";
 import type { ObjectAction } from "../lib/object-policy";
 import { projectPermissionsIn } from "../lib/project-roles";
 import { assertProjectAccess, type AppContext } from "../lib/project-access";
@@ -36,7 +37,9 @@ import {
   updateOwnRequest,
 } from "../lib/graph/requests";
 import { currentRelease, diffItems, discardDraft, getRelease, notifyChanges, notifyRelease, pendingChanges, publish, releaseContent, rollback, type ReleaseItem } from "../lib/graph/release";
+import { notifyAccess } from "../lib/access/notify";
 import { importGraph, type ImportMode, type ImportRights } from "../lib/graph/import";
+import { applyMovedRules, parseMovedRules } from "../lib/graph/moved-access";
 
 /**
  * Knowledge graph routes. Seeing the graph needs graph.view (the caller's role in that project);
@@ -126,6 +129,43 @@ const domainRef = (node: { id: number; ownerId: string | null; name: string; met
   ({ type: "domain", id: node.id, ownerId: node.ownerId, builtIn: isBuiltIn(node) });
 const conceptRef = (concept: { id: number; ownerId: string | null }): GraphItemRef => ({ type: "concept", id: concept.id, ownerId: concept.ownerId });
 
+/** How a new item's access record is made and the engines told; replaced in tests. */
+export interface RegisterSteps {
+  ensure: (items: GraphItemRef[]) => Promise<unknown>;
+  notify: () => Promise<void>;
+}
+
+const stepsFor = (c: AppContext, s: Scope): RegisterSteps => ({
+  ensure: (items) => ensureGraphObjects(c.get("db"), s.orgId, s.projectId, items),
+  notify: () => notifyAccess(c.env, s.projectId),
+});
+
+/**
+ * New or imported domains and concepts: their access records now, not at their first access check,
+ * then the engines are told, so they fetch the owner rule at once (records first, or they'd fetch nothing new).
+ */
+export async function registerItems(items: GraphItemRef[], steps: RegisterSteps): Promise<void> {
+  if (items.length) await steps.ensure(items);
+  await steps.notify();
+}
+
+const registerNew = (c: AppContext, s: Scope, item: GraphItemRef) => registerItems([item], stepsFor(c, s));
+
+/** After an import: every domain and concept has its access record, then the engines are told. */
+async function registerAll(c: AppContext, s: Scope): Promise<void> {
+  const db = c.get("db");
+  const [cs, ds] = await Promise.all([
+    db.select({ id: concepts.id, ownerId: concepts.ownerId }).from(concepts)
+      .where(and(eq(concepts.projectId, s.projectId), isNull(concepts.deletedAt))),
+    db.select({ id: graphNodes.id, ownerId: graphNodes.ownerId }).from(graphNodes)
+      .where(and(eq(graphNodes.projectId, s.projectId), eq(graphNodes.kind, "domain"), isNull(graphNodes.deletedAt))),
+  ]);
+  await registerItems([
+    ...cs.map((x): GraphItemRef => ({ type: "concept", id: x.id, ownerId: x.ownerId })),
+    ...ds.map((x): GraphItemRef => ({ type: "domain", id: x.id, ownerId: x.ownerId })),
+  ], stepsFor(c, s));
+}
+
 /** The caller's actions on these domains and concepts, by graphItemKey. */
 const actionsOn = (c: AppContext, s: Scope, items: GraphItemRef[]) => graphItemsAccess(c.get("db"), callerOf(c), s, items);
 
@@ -210,9 +250,102 @@ async function withActions<N extends { id: number; kind: string; ownerId: string
 ) {
   const access = await actionsOn(c, s, [...nodes.filter((n) => n.kind === "domain").map(domainRef), ...conceptRows.map(conceptRef)]);
   const actionsOf = (key: string) => access.get(key)?.actions ?? [];
+  // A domain or concept they can't view (unpublished and not shared with them) is left out (14 Dec).
+  const sees = (key: string) => actionsOf(key).includes("view");
   return {
-    nodes: nodes.map((n) => (n.kind === "domain" ? { ...n, actions: actionsOf(graphItemKey("domain", n.id)) } : n)),
-    concepts: conceptRows.map((x) => ({ ...x, actions: actionsOf(graphItemKey("concept", x.id)) })),
+    nodes: nodes
+      .filter((n) => n.kind !== "domain" || sees(graphItemKey("domain", n.id)))
+      .map((n) => (n.kind === "domain" ? { ...n, actions: actionsOf(graphItemKey("domain", n.id)) } : n)),
+    concepts: conceptRows
+      .filter((x) => sees(graphItemKey("concept", x.id)))
+      .map((x) => ({ ...x, actions: actionsOf(graphItemKey("concept", x.id)) })),
+  };
+}
+
+/** A change, request or release item, as every graph read names one. `id` null: a proposal for a new item. */
+type ItemRef = { entity: string; id: number | null };
+
+/**
+ * Whether someone who isn't the project's Admin sees an item: a part (prompt part, file, setting) that
+ * still exists, or a domain or concept they can view. Pure; `viewable` holds the graphItemKeys they view.
+ */
+export function seesItem(r: ItemRef, nodeKinds: Map<number, string>, viewable: Set<string>): boolean {
+  if (r.id === null) return true;
+  if (r.entity === "node") {
+    const kind = nodeKinds.get(r.id);
+    return kind !== undefined && (kind !== "domain" || viewable.has(graphItemKey("domain", r.id)));
+  }
+  return r.entity === "concept" && viewable.has(graphItemKey("concept", r.id));
+}
+
+/**
+ * Which of these items the caller sees: Admins all; anyone else as seesItem. Deleted items only Admins.
+ * `strict` (publishing): an Admin too only as their access says (a restriction narrows them), deleted items still.
+ */
+async function itemViewer(c: AppContext, s: Scope, refs: ItemRef[], strict = false): Promise<(r: ItemRef) => boolean> {
+  const admin = await isProjectAdmin(c, s);
+  if (admin && !strict) return () => true;
+  const db = c.get("db");
+  const idsOf = (entity: string) => [...new Set(refs.filter((r) => r.entity === entity && r.id !== null).map((r) => r.id!))];
+  const [nodeIds, conceptIds] = [idsOf("node"), idsOf("concept")];
+  const [nodes, conceptRows] = await Promise.all([
+    nodeIds.length
+      ? db.select({ id: graphNodes.id, kind: graphNodes.kind, ownerId: graphNodes.ownerId, name: graphNodes.name, meta: graphNodes.meta }).from(graphNodes)
+        .where(and(eq(graphNodes.projectId, s.projectId), inArray(graphNodes.id, nodeIds), isNull(graphNodes.deletedAt)))
+      : [],
+    conceptIds.length
+      ? db.select({ id: concepts.id, ownerId: concepts.ownerId }).from(concepts)
+        .where(and(eq(concepts.projectId, s.projectId), inArray(concepts.id, conceptIds), isNull(concepts.deletedAt)))
+      : [],
+  ]);
+  const access = await actionsOn(c, s, [...nodes.filter((n) => n.kind === "domain").map(domainRef), ...conceptRows.map(conceptRef)]);
+  const viewable = new Set([...access].filter(([, a]) => a.actions.includes("view")).map(([key]) => key));
+  const nodeKinds = new Map(nodes.map((n) => [n.id, n.kind]));
+  const existing = new Set([...nodes.map((n) => `node:${n.id}`), ...conceptRows.map((x) => `concept:${x.id}`)]);
+  // An Admin sees a deleted item's removal: nothing is left to restrict.
+  return (r) => seesItem(r, nodeKinds, viewable) || (admin && r.id !== null && !existing.has(`${r.entity}:${r.id}`));
+}
+
+/** The preview's lists with only what the caller sees, and how many changes they can't. Pure. */
+export function splitSeen<T>(d: { added: T[]; changed: T[]; removed: T[] }, sees: (r: T) => boolean) {
+  const all = [...d.added, ...d.changed, ...d.removed];
+  return {
+    added: d.added.filter(sees),
+    changed: d.changed.filter(sees),
+    removed: d.removed.filter(sees),
+    hidden: all.filter((r) => !sees(r)).length,
+  };
+}
+
+/** Why this caller can't publish: changes in items they can't see. Null: they may. Pure. */
+export function publishBlockedReason(hidden: number): string | null {
+  if (!hidden) return null;
+  return `This draft has ${hidden} change${hidden === 1 ? "" : "s"} in items you can't see. `
+    + "The project's owner, or the owner of those items, has to publish it.";
+}
+
+/** The publish preview as this caller may see it, strict: a restricted Admin doesn't see restricted items. */
+async function previewFor(c: AppContext, s: Scope) {
+  const pending = await pendingChanges(c.get("db"), s);
+  const sees = await itemViewer(c, s, [...pending.added, ...pending.changed, ...pending.removed], true);
+  return { ...pending, ...splitSeen(pending, sees) };
+}
+
+/** A diff or the publish preview, with only the items the caller sees. */
+async function onlySeen<T extends ItemRef & { id: number }>(c: AppContext, s: Scope, d: { added: T[]; changed: T[]; removed: T[] }) {
+  const sees = await itemViewer(c, s, [...d.added, ...d.changed, ...d.removed]);
+  return { added: d.added.filter(sees), changed: d.changed.filter(sees), removed: d.removed.filter(sees) };
+}
+
+/** Only the links and terms of what's left in: none to or from a domain or concept left out. */
+export function visibleLinks<E extends { parentId: number; childNodeId: number | null; childConceptId: number | null }, T extends { nodeId: number }>(
+  edges: E[], terms: T[], nodeIds: Set<number>, conceptIds: Set<number>,
+): { edges: E[]; terms: T[] } {
+  return {
+    edges: edges.filter((e) => nodeIds.has(e.parentId)
+      && (e.childNodeId === null || nodeIds.has(e.childNodeId))
+      && (e.childConceptId === null || conceptIds.has(e.childConceptId))),
+    terms: terms.filter((t) => nodeIds.has(t.nodeId)),
   };
 }
 
@@ -246,11 +379,12 @@ graphRouter.get(
       withActions(c, s, wc.nodes, wc.concepts),
       isProjectAdmin(c, s),
     ]);
+    const links = visibleLinks(wc.edges, wc.terms, new Set(mine.nodes.map((n) => n.id)), new Set(mine.concepts.map((x) => x.id)));
     return c.json({
       nodes: mine.nodes.map((n) => withOwner(n, owners)),
       concepts: mine.concepts.map((x) => withOwner(x, owners)),
-      edges: sortedEdges(wc.edges),
-      terms: wc.terms,
+      edges: sortedEdges(links.edges),
+      terms: links.terms,
       currentRelease: current
         ? { id: current.release.id, seq: current.release.seq, rootHash: current.release.rootHash, createdAt: current.release.createdAt, eventSeq: current.eventSeq }
         : null,
@@ -295,6 +429,7 @@ graphRouter.get(
       ownerNames(db, [node.ownerId]),
       withActions(c, s, [node], []),
     ]);
+    if (!mine.nodes.length) throw new HttpError(404, "Node not found");
     return c.json({ ...withOwner(mine.nodes[0], owners), edges: proposal.edges, terms: proposal.terms, openChangeRequests: requests });
   }),
 );
@@ -314,6 +449,7 @@ graphRouter.post(
       await lockProject(q, s.projectId);
       return writeNode(q, s, null, p);
     });
+    if (node.kind === "domain") await registerNew(c, s, domainRef(node));
     return c.json({ ...node, edges: p.edges, terms: p.terms }, 201);
   }),
 );
@@ -361,6 +497,7 @@ graphRouter.delete(
       await deleteNode(q, s, current, editVersion);
       if (current.kind === "domain") await dropObject(q, domainRef(current));
     });
+    if (found.kind === "domain") await notifyAccess(c.env, s.projectId);
     return c.json({ message: "Node deleted" });
   }),
 );
@@ -383,6 +520,7 @@ graphRouter.put(
       await logChange(q, s, { entity: "node", entityId: node.id, action: "owner", before: { ownerId: node.ownerId }, after: { ownerId } });
       return updated;
     });
+    await notifyAccess(c.env, s.projectId);
     return c.json(row);
   }),
 );
@@ -433,6 +571,7 @@ graphRouter.get(
       ownerNames(db, [concept.ownerId]),
     ]);
     const mine = await withActions(c, s, [], [concept]);
+    if (!mine.concepts.length) throw new HttpError(404, "Concept not found");
     return c.json({ ...withOwner(mine.concepts[0], owners), usedBy, openChangeRequests: requests });
   }),
 );
@@ -447,6 +586,7 @@ graphRouter.post(
       await lockProject(q, s.projectId);
       return writeConcept(q, s, null, fields);
     });
+    await registerNew(c, s, conceptRef(concept));
     return c.json(concept, 201);
   }),
 );
@@ -487,6 +627,7 @@ graphRouter.delete(
       await deleteConcept(q, s, current, editVersion);
       await dropObject(q, conceptRef(current));
     });
+    await notifyAccess(c.env, s.projectId);
     return c.json({ message: "Concept deleted" });
   }),
 );
@@ -508,6 +649,7 @@ graphRouter.put(
       await logChange(q, s, { entity: "concept", entityId: concept.id, action: "owner", before: { ownerId: concept.ownerId }, after: { ownerId } });
       return updated;
     });
+    await notifyAccess(c.env, s.projectId);
     return c.json(row);
   }),
 );
@@ -526,9 +668,11 @@ graphRouter.get(
       .where(and(eq(graphChangeRequests.projectId, s.projectId), status === "all" ? undefined : eq(graphChangeRequests.status, status)))
       .orderBy(desc(graphChangeRequests.createdAt))
       .limit(200);
-    const people = await ownerNames(db, rows.flatMap((r) => [r.authorId, r.reviewedBy]));
+    const sees = await itemViewer(c, s, rows.map((r) => ({ entity: r.entity, id: r.entityId })));
+    const shown = rows.filter((r) => sees({ entity: r.entity, id: r.entityId }));
+    const people = await ownerNames(db, shown.flatMap((r) => [r.authorId, r.reviewedBy]));
     return c.json(
-      rows.map((r) => ({
+      shown.map((r) => ({
         ...r,
         author: r.authorId ? { id: r.authorId, ...(people.get(r.authorId) ?? {}) } : null,
         reviewer: r.reviewedBy ? { id: r.reviewedBy, ...(people.get(r.reviewedBy) ?? {}) } : null,
@@ -543,6 +687,8 @@ graphRouter.get(
   handler(async (c, s) => {
     const db = c.get("db");
     const request = await getRequest(db, s.projectId, parseId(c.req.param("id"), "change request"));
+    const ref = { entity: request.entity, id: request.entityId };
+    if (!(await itemViewer(c, s, [ref]))(ref)) throw new HttpError(404, "Change request not found");
     const target = await currentTarget(db, s, request);
     // A merged request: what the merge actually changed (before → after), from the history.
     const [merged] =
@@ -666,7 +812,9 @@ graphRouter.get(
   handler(async (c, s) => {
     const db = c.get("db");
     const release = await getRelease(db, s.projectId, parseId(c.req.param("seq"), "release"));
-    return c.json({ ...release, content: await releaseContent(db, s.projectId, release.items as ReleaseItem[]) });
+    const content = await releaseContent(db, s.projectId, release.items as ReleaseItem[]);
+    const sees = await itemViewer(c, s, content);
+    return c.json({ ...release, content: content.filter(sees) });
   }),
 );
 
@@ -688,7 +836,8 @@ graphRouter.get(
       fromItems = (parent?.items as ReleaseItem[] | undefined) ?? [];
       fromSeq = parent?.seq ?? null;
     }
-    return c.json({ from: fromSeq, to: to.seq, ...(await diffItems(db, s.projectId, fromItems, to.items as ReleaseItem[])) });
+    const diff = await diffItems(db, s.projectId, fromItems, to.items as ReleaseItem[]);
+    return c.json({ from: fromSeq, to: to.seq, ...(await onlySeen(c, s, diff)) });
   }),
 );
 
@@ -716,7 +865,7 @@ graphRouter.get(
     const entity = c.req.query("entity");
     const entityId = c.req.query("entityId");
     if (entity !== undefined && entity !== "node" && entity !== "concept") throw new HttpError(400, "entity must be node or concept");
-    const rows = await db
+    const changes = await db
       .select()
       .from(graphChanges)
       .where(
@@ -728,6 +877,8 @@ graphRouter.get(
       )
       .orderBy(desc(graphChanges.changedAt), desc(graphChanges.id))
       .limit(200);
+    const sees = await itemViewer(c, s, changes.map((r) => ({ entity: r.entity, id: r.entityId })));
+    const rows = changes.filter((r) => sees({ entity: r.entity, id: r.entityId }));
     // Merged changes also name the request's author.
     const requestIds = [...new Set(rows.flatMap((r) => (r.changeRequestId !== null ? [r.changeRequestId] : [])))];
     const requests = requestIds.length
@@ -760,7 +911,7 @@ graphRouter.get(
 /** GET /publish/preview — what publishing now would change; 409 if the graph can't be published. */
 graphRouter.get(
   "/publish/preview",
-  handler(async (c, s) => c.json(await pendingChanges(c.get("db"), s))),
+  handler(async (c, s) => c.json(await previewFor(c, s))),
 );
 
 /** POST /discard — put the working copy back to the live release (any admin). Nothing is published. */
@@ -777,6 +928,9 @@ graphRouter.post(
   "/publish",
   handler(async (c, s) => {
     await requireProjectAdmin(c, s);
+    // Publishing sends every change out: not by someone who can't see all of them.
+    const blocked = publishBlockedReason((await previewFor(c, s)).hidden);
+    if (blocked) throw new HttpError(409, blocked);
     const body = await c.req.json().catch(() => ({}) as Record<string, unknown>);
     const notes = typeof (body as { notes?: unknown }).notes === "string" ? ((body as { notes: string }).notes.trim() || null) : null;
     const result = await tx(c, (q) => publish(q, s, notes), "repeatable read");
@@ -865,18 +1019,27 @@ graphRouter.post(
     const body = await readBody(c);
     const mode: ImportMode = body.mode === "replace" ? "replace" : "merge";
     const dryRun = body.dryRun === true;
+    // Moving an engine's graph: its rules come along (owners, published, shares, restrictions). They
+    // give items to other people, so only the project's Admins may send them.
+    const moved = parseMovedRules(body.access);
+    if (moved.length && !(await isProjectAdmin(c, s))) {
+      return c.json({ error: "Only the project's Admins can move a graph with its access rules" }, 403);
+    }
     const may = await importRights(c, s);
     let result: unknown;
     try {
       result = await tx(c, async (q) => {
         const r = await importGraph(q, s, body.data, mode, may);
-        if (dryRun) throw new DryRun(r);
-        return r;
+        const access = await applyMovedRules(q, s, moved);
+        if (dryRun) throw new DryRun({ ...r, access });
+        return { ...r, access };
       });
     } catch (err) {
       if (!(err instanceof DryRun)) throw err;
       result = err.result;
     }
+    // Any import can add or remove domains and concepts, so engines fetch the rules again.
+    if (!dryRun) await registerAll(c, s);
     return c.json({ dryRun, ...(result as object) });
   }),
 );

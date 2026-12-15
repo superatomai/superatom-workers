@@ -33,6 +33,16 @@ export interface VerifiedSession {
 	orgId: string | null;
 	role: UserRole;
 	/**
+	 * Their one role in this project, as SA-API decides it (lib/project-roles.ts projectRoleHolders): org
+	 * Owner/Admin, super admin or the project's owner → project Admin; else their role here; else their
+	 * "all projects" role. Null: none.
+	 */
+	projectRoleId: string | null;
+	/** That role is the built-in project Admin: the engine treats them as an admin of its items. */
+	projectAdmin: boolean;
+	/** Their org role (users.role_id); null for a built-in role kept only as users.role. */
+	orgRoleId: string | null;
+	/**
 	 * The user's data-access config in this project (see sessionAccess).
 	 *
 	 * Resolved HERE for the same reason role is: the data plane needs to know
@@ -187,6 +197,9 @@ export async function verifyBrowserSession(
 		const rows = await executeQuery<{
 			org_id: string | null;
 			role: UserRole;
+			org_role_id: string | null;
+			project_role_id: string | null;
+			admin_role_id: string | null;
 			is_active: boolean;
 			tokens_valid_after: string | null;
 			project_config: unknown;
@@ -198,7 +211,22 @@ export async function verifyBrowserSession(
 			// project_config: their access configuration in this project, set by an
 			// admin (user_project_access_configs); null when there is none. Compared
 			// as text, so an odd projectId finds none.
+			// project_role_id: their one role here, as SA-API decides it (lib/project-roles.ts projectRoleHolders):
+			// an org Owner or Admin, a super admin, or the project's owner is its Admin; else their role in the
+			// project; else their "all projects" role unless they reach selected projects only.
 			`SELECT u.org_id, u.role, u.is_active, u.tokens_valid_after,
+			        u.role_id::text AS org_role_id,
+			        COALESCE(
+			          CASE WHEN u.role = 'super_admin'
+			                 OR COALESCE((SELECT r.key FROM roles r WHERE r.id = u.role_id),
+			                             CASE WHEN u.role = 'org_admin' THEN 'admin' END) IN ('owner', 'admin')
+			                 OR EXISTS (SELECT 1 FROM objects o WHERE o.type = 'project' AND o.ref_id = $3 AND o.owner_id = u.id)
+			               THEN (SELECT r.id FROM roles r WHERE r.key = 'project_admin' AND r.is_system AND r.org_id IS NULL) END,
+			          (SELECT pm.role_id FROM project_members pm
+			            WHERE pm.user_id = u.id AND pm.project_id::text = $3 AND pm.role_id IS NOT NULL),
+			          CASE WHEN u.project_scope <> 'selected' THEN u.all_projects_role_id END
+			        )::text AS project_role_id,
+			        (SELECT r.id FROM roles r WHERE r.key = 'project_admin' AND r.is_system AND r.org_id IS NULL)::text AS admin_role_id,
 			        pc.config AS project_config,
 			        ($2::uuid IS NULL OR EXISTS (
 			          SELECT 1 FROM refresh_tokens WHERE family_id = $2::uuid AND revoked_at IS NULL
@@ -251,6 +279,9 @@ export async function verifyBrowserSession(
 			userId,
 			orgId: account.org_id,
 			role: account.role,
+			projectRoleId: account.project_role_id,
+			projectAdmin: !!account.project_role_id && account.project_role_id === account.admin_role_id,
+			orgRoleId: account.org_role_id,
 			...sessionAccess(tokenConfig, account.project_config),
 		};
 	} catch (error: any) {

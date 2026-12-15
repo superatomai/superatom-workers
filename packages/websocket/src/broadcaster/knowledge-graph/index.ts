@@ -1,4 +1,5 @@
 import type { BroadcastMessage, ClientInfo } from '../types';
+import { handleAccessAck, handleAccessNotice, handleAccessPull } from './access';
 import { handleChangesNotice, handleDraftAck, handleDraftPull } from './draft';
 import { handleHistoryPull } from './history';
 import { handleAck, handleHello, handleProgramsNotice, handleReleaseNotice } from './replication';
@@ -27,6 +28,7 @@ export class KnowledgeGraph {
 		if (pathname === '/graph-release') return handleReleaseNotice(this.ctx, request);
 		if (pathname === '/graph-changes') return handleChangesNotice(this.ctx, request);
 		if (pathname === '/programs-changed') return handleProgramsNotice(this.ctx, request);
+		if (pathname === '/access-changed') return handleAccessNotice(this.ctx, request);
 		return null;
 	}
 
@@ -48,6 +50,12 @@ export class KnowledgeGraph {
 				return true;
 			case 'GRAPH_HISTORY_PULL':
 				await handleHistoryPull(this.ctx, ws, clientInfo, msg);
+				return true;
+			case 'ACCESS_PULL':
+				await handleAccessPull(this.ctx, ws, clientInfo, msg);
+				return true;
+			case 'ACCESS_ACK':
+				handleAccessAck(this.ctx, clientInfo, msg);
 				return true;
 			case 'GRAPH_USE_VERSION':
 				await this.versions.handleUseVersion(ws, clientInfo, msg);

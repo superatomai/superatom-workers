@@ -46,6 +46,8 @@ export interface ConceptFields {
   returns: Record<string, unknown>;
   aliases: string[];
   description: string | null;
+  /** An Iconify name ("mdi:mail") or SVG code; null: the default icon. */
+  icon: string | null;
   sourceId: string | null;
   originRef: string | null;
   /** Off: answers leave it out. */
@@ -73,6 +75,18 @@ function str(v: unknown, field: string, max: number, { required = false, allowEm
   if (!s && !allowEmpty) return required ? bad(`${field} is required`) : null;
   if (s.length > max) return bad(`${field} is longer than ${max} characters`);
   return s;
+}
+
+const ICONIFY_NAME = /^[a-z0-9]+(-[a-z0-9]+)*:[a-z0-9]+(-[a-z0-9]+)*$/;
+export const MAX_SVG_ICON = 10_000;
+
+/** A concept's icon: an Iconify name ("mdi:mail") or SVG code; empty means none. */
+export function parseIcon(v: unknown): string | null {
+  const s = str(v, "icon", MAX_SVG_ICON);
+  if (s === null) return null;
+  if (/^<svg[\s>]/i.test(s) && /<\/svg>$/i.test(s)) return s;
+  if (ICONIFY_NAME.test(s)) return s;
+  return bad('icon must be an Iconify name such as "mdi:mail", or SVG code starting with <svg');
 }
 
 function strList(v: unknown, field: string, max = 64): string[] {
@@ -206,6 +220,7 @@ export function parseConceptInput(body: unknown, base?: ConceptFields): ConceptF
     returns: pick("returns", () => (isObject(body.returns) ? (body.returns as Record<string, unknown>) : bad("returns must be an object")), {}),
     aliases: pick("aliases", () => strList(body.aliases, "aliases"), []),
     description: pick("description", () => str(body.description, "description", 240), null),
+    icon: pick("icon", () => parseIcon(body.icon), null),
     sourceId: pick("sourceId", () => str(body.sourceId, "sourceId", 100), null),
     originRef: pick("originRef", () => str(body.originRef, "originRef", 100), null),
     active: pick("active", () => (typeof body.active === "boolean" ? body.active : bad("active must be true or false")), true),

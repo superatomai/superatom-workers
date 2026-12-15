@@ -210,14 +210,17 @@ export function appActions(caller: Caller, app: AppRow, orgId: string, object: O
 }
 
 /**
- * A domain or concept: an owned item anyone whose role shows the graph (`graph.view`) views (1 Dec).
- * `builtIn`: the shared or default domain, which a role with `instructions.edit` edits as if shared Edit.
+ * A domain or concept: an owned item, as a dashboard (15 Dec). Its owner, the project's owner and the Admins
+ * always; everyone in the project views it when it's available to everyone (`everyone`, the project share);
+ * restrictions narrow it. `builtIn`: the shared or default domain, always available to everyone, which a role
+ * with `instructions.edit` edits as if shared Edit.
  */
-export function graphItemActions(caller: Caller, object: ObjectRow, grants: ObjectAction[], denies: ObjectAction[], inScope: boolean, builtIn = false): ObjectAction[] {
+export function graphItemActions(caller: Caller, object: ObjectRow, grants: ObjectAction[], denies: ObjectAction[], inScope: boolean,
+  builtIn = false, everyone = false): ObjectAction[] {
   const projectId = object.projectId!;
   const held = caller.projectPermissions?.get(projectId) ?? [];
   const fromRole: ObjectAction[] = builtIn && held.includes("instructions.edit") ? ["view", "edit"] : [];
-  return ownedItemActions(caller, { type: object.type, projectId }, object.orgId, object, [...grants, ...fromRole], denies, inScope, held.includes("graph.view"));
+  return ownedItemActions(caller, { type: object.type, projectId }, object.orgId, object, [...grants, ...fromRole], denies, inScope, everyone || builtIn);
 }
 
 /**

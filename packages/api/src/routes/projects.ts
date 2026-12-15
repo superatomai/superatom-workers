@@ -10,6 +10,7 @@ import { BUILT_IN_PROJECT_ROLES, findProjectRole, mayReceiveProject, permissions
 import { RESERVED_KEYS, checkedPermissions, keyFrom } from "./roles";
 import { writeTogether } from "../lib/write-together";
 import { actorOf, logAccess } from "../lib/access-log";
+import { notifyAccess } from "../lib/access/notify";
 import { callerOf, projectAccess, projectPowers, projectsAccess, projectsSharedWith, projectsWithGraphItems, type ProjectAccess } from "../lib/access";
 
 export const DEFAULT_DESIGN_SYSTEM = {
@@ -514,6 +515,7 @@ projectsRouter.put("/:projectId/owner", async (c) => {
     orgId, actorId: actorOf(c), action: "object.handed_over", target: { type: "project", id: projectId },
     subjectId: userId, before: { ownerId: access.object.ownerId }, after: { ownerId: userId },
   });
+  await notifyAccess(c.env, projectId);
   return c.json({ ownerId: userId });
 });
 

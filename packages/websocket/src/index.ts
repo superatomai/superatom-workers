@@ -25,6 +25,9 @@ const INTERNAL_IDENTITY_HEADERS = [
 	'x-sa-session-user',
 	'x-sa-session-org',
 	'x-sa-session-role',
+	'x-sa-session-project-role',
+	'x-sa-session-project-admin',
+	'x-sa-session-org-role',
 	'x-sa-session-config',
 	'x-sa-session-config-source',
 ];
@@ -54,8 +57,8 @@ export default {
 			return apiKeyResponse;
 		}
 
-		// Internal only: sa-api calls the DO's /graph-release and /graph-changes via its binding; never forward them from outside.
-		if (url.pathname === '/graph-release' || url.pathname === '/graph-changes') {
+		// Internal only: sa-api calls the DO's /graph-release, /graph-changes and /access-changed via its binding; never forward them from outside.
+		if (url.pathname === '/graph-release' || url.pathname === '/graph-changes' || url.pathname === '/access-changed') {
 			return new Response('Not found', { status: 404 });
 		}
 
@@ -197,6 +200,9 @@ export default {
 				forwardedHeaders.set('x-sa-session-user', session.userId);
 				forwardedHeaders.set('x-sa-session-role', session.role);
 				if (session.orgId) forwardedHeaders.set('x-sa-session-org', session.orgId);
+				if (session.projectRoleId) forwardedHeaders.set('x-sa-session-project-role', session.projectRoleId);
+				if (session.projectAdmin) forwardedHeaders.set('x-sa-session-project-admin', 'true');
+				if (session.orgRoleId) forwardedHeaders.set('x-sa-session-org-role', session.orgRoleId);
 				// base64 so a label with a non-ASCII character cannot break the header.
 				// Headers are byte strings; JSON straight in would corrupt or throw.
 				if (session.config != null) {

@@ -8,6 +8,7 @@ import { projectPermissions } from "../middleware/auth";
 import { projectAllowed, scopeOfUser } from "../lib/project-scope";
 import { accessList, appItem, defaultAppOf, shareCeiling } from "../lib/access-list";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
+import { notifyAccess } from "../lib/access/notify";
 import { OBJECT_ACTIONS, isObjectAction, type ObjectAction } from "../lib/object-policy";
 import { BUILT_IN_ROLES, hasFixedPower, orgRoleOf, roleAndPermissions, type BuiltInRole } from "../lib/permissions";
 import type { Database } from "../db";
@@ -435,6 +436,7 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
       action: body.action, reason: body.reason as string | undefined, createdBy: c.get("userId"),
     }).onConflictDoNothing().returning();
     if (!row) return c.json({ error: "This deny already exists" }, 409);
+    await notifyAccess(c.env, result.target.projectId);
     await logAccess(c.get("db"), { orgId: result.target.orgId, actorId: actorOf(c), action: "denial.added",
       target: { type: "object", id: result.target.object.id }, subjectId: principalType === "user" ? principalId : null,
       after: { principalType, principalId, action: body.action, reason: row.reason } });
@@ -465,6 +467,7 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
     }
     const [row] = await c.get("db").delete(objectDenials).where(where).returning();
     if (!row) return c.json({ error: "Deny not found" }, 404);
+    await notifyAccess(c.env, result.target.projectId);
     await logAccess(c.get("db"), { orgId: result.target.orgId, actorId: actorOf(c), action: "denial.removed",
       target: { type: "object", id: result.target.object.id }, subjectId: row.principalType === "user" ? row.principalId : null,
       before: { principalType: row.principalType, principalId: row.principalId, action: row.action, reason: row.reason } });
@@ -476,7 +479,8 @@ export function denialRoutes(router: Hono<any>, path: string, resolve: (c: any) 
  * Logs a share: on the object, about who it is for (a person, when it is one),
  * with the role before and after by name, as it was called at the time.
  */
-function logGrant(
+/** Records a share change and tells the project's engines (every share route ends here). */
+async function logGrant(
   c: any,
   target: ShareTarget,
   action: "grant.added" | "grant.changed" | "grant.removed",
@@ -485,6 +489,7 @@ function logGrant(
   afterActions: readonly string[] | null
 ) {
   const who = { principalType: grant.principalType, principalId: grant.principalId };
+  await notifyAccess(c.env, target.projectId);
   return logAccess(c.get("db"), {
     orgId: target.orgId,
     actorId: actorOf(c),

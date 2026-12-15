@@ -19,6 +19,7 @@ import {
 } from "../lib/access";
 import { projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
 import { actorOf, logAccess, logRefusal } from "../lib/access-log";
+import { notifyAccess } from "../lib/access/notify";
 import { OBJECT_ACTIONS } from "../lib/object-policy";
 import { ownsSameName, sameNameMessage } from "../lib/item-names";
 import { ownerNames } from "../lib/owner-names";
@@ -340,6 +341,7 @@ appsRouter.put("/apps/:appId/owner", authMiddleware, async (c) => {
     before: { ownerId: checked.access.object.ownerId },
     after: { ownerId: userId },
   });
+  await notifyAccess(c.env, app.projectId);
   return c.json(shape({ ...checked.access, object }));
 });
 

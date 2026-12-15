@@ -60,6 +60,8 @@ function conceptContent(c: ConceptRow) {
     sourceId: c.sourceId,
     // Only when off, so every concept published before this field keeps its hash.
     ...(c.active ? {} : { active: false }),
+    // Only when set, for the same reason.
+    ...(c.icon ? { icon: c.icon } : {}),
   };
 }
 

@@ -12,6 +12,7 @@ import {
   type AppAccess, type Caller, type ObjectAccess,
 } from "./access";
 import { isObjectAction, type ObjectAction } from "./object-policy";
+import { publishedObjects } from "./access/records";
 import { isAdminEverywhere, orgRoleOf, permissionsOf, type UserRoleKind } from "./permissions";
 import { effectiveProjectRoleId, projectAdminRoleId, projectPermissionsOf, projectRolesById, type ProjectRole } from "./project-roles";
 
@@ -85,10 +86,10 @@ export const appItem = (a: Pick<AppAccess, "app" | "orgId" | "object">, defaultA
 });
 
 /** A domain or concept: graphItemActions, with its own and its project's shares together (as an app). */
-export const graphItem = (a: Pick<ObjectAccess, "object" | "orgId" | "projectId"> & { builtIn?: boolean }): ListItem => ({
+export const graphItem = (a: Pick<ObjectAccess, "object" | "orgId" | "projectId"> & { builtIn?: boolean; published?: boolean }): ListItem => ({
   ...a,
   decide: (caller, item, project, inScope) =>
-    graphItemActions(caller, a.object, [...item.grants, ...project.grants], [...item.denies, ...project.denies], inScope, a.builtIn),
+    graphItemActions(caller, a.object, [...item.grants, ...project.grants], [...item.denies, ...project.denies], inScope, a.builtIn, a.published),
 });
 
 /** A program, as it is once published: what its owner's ticks are about. */
@@ -161,7 +162,10 @@ export function accessEntryFor(p: PersonInput, item: ListItem): AccessEntry {
 export async function itemFor(db: Database, target: Pick<ObjectAccess, "object" | "orgId" | "projectId">): Promise<(projectObject: ObjectAccess["object"]) => ListItem> {
   if (target.object.type === PROJECT_OBJECT) return () => projectItem(target);
   if (target.object.type === SOURCE_OBJECT) return (projectObject) => sourceItem(target, projectObject);
-  if ((GRAPH_OBJECT_TYPES as readonly string[]).includes(target.object.type)) return () => graphItem(target);
+  if ((GRAPH_OBJECT_TYPES as readonly string[]).includes(target.object.type)) {
+    const published = (await publishedObjects(db, [target.object.id])).has(target.object.id);
+    return () => graphItem({ ...target, published });
+  }
   if (target.object.type === PROGRAM_OBJECT) return () => programItem(target);
   const [[app], defaultAppId] = await Promise.all([
     db.select().from(apps).where(eq(apps.id, target.object.refId)).limit(1),
