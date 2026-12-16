@@ -106,9 +106,6 @@ export type Env = {
   CARTESIA_API_KEY?: string;
   /** Cartesia voice id; defaults to "Skylar" (en-US). */
   CARTESIA_VOICE_ID?: string;
-  /** OpenRouter speech model and voice; default elevenlabs/eleven-flash-v2.5, "sarah". */
-  OPENROUTER_TTS_MODEL?: string;
-  OPENROUTER_TTS_VOICE?: string;
 };
 
 export type AppVariables = {
