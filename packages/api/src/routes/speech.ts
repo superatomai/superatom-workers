@@ -43,8 +43,61 @@ speechRouter.use("*", authMiddleware);   // NOT adminOnly — every signed-in us
  * flag — the worker is the single source of truth for whether voice is configured.
  */
 speechRouter.get("/capabilities", (c) =>
-  c.json({ available: Boolean(c.env.OPENROUTER_API_KEY), maxDurationMs: 30_000 })
+  c.json({
+    available: Boolean(c.env.OPENROUTER_API_KEY),
+    maxDurationMs: 30_000,
+    // Spoken replies: the voices this deployment can produce, best first.
+    tts: { providers: ttsProviders(c.env) },
+  })
 );
+
+/**
+ * POST /speech/synthesize
+ * JSON: { text: string, provider?: "cartesia" | "openrouter" }
+ * → audio/mpeg bytes, streamed through as the provider produces them.
+ *
+ * Short spoken lines only (an agent's progress line or the first sentences of an
+ * answer), so the text is capped. Nothing is logged: the text can carry customer
+ * data, the same rule as transcripts (docs/SPEECH-TO-TEXT-DESIGN.md §9).
+ */
+speechRouter.post("/synthesize", async (c) => {
+  const userId = c.get("userId");
+  const providers = ttsProviders(c.env);
+  if (!providers.length) return c.json({ error: "Spoken replies are not configured on this deployment" }, 503);
+
+  // Separate key from transcription, so speaking an answer never uses up the mic's allowance.
+  const { success } = await c.env.SPEECH_RATE_LIMITER.limit({ key: `tts:${userId}` });
+  if (!success) return c.json({ error: "Too many voice requests. Wait a moment and try again." }, 429);
+
+  const body = await c.req.json().catch(() => null) as { text?: unknown; provider?: unknown } | null;
+  const text = typeof body?.text === "string" ? body.text.replace(/\s+/g, " ").trim() : "";
+  if (!text) return c.json({ error: "No text to speak" }, 400);
+  if (text.length > MAX_TTS_CHARS) return c.json({ error: `Text too long (max ${MAX_TTS_CHARS} characters)` }, 400);
+
+  const asked = typeof body?.provider === "string" ? body.provider : "";
+  if (asked && !providers.includes(asked as TtsProvider)) return c.json({ error: `Voice provider not available: ${asked}` }, 400);
+  const provider = (asked || providers[0]) as TtsProvider;
+
+  let upstream: Response;
+  try {
+    upstream = provider === "cartesia" ? await cartesiaSpeech(c.env, text) : await openRouterSpeech(c.env, text);
+  } catch (err: any) {
+    console.error(`[speech] synthesis (${provider}) failed:`, err?.message);
+    return c.json({ error: "Could not produce the voice. Please try again." }, 502);
+  }
+  if (!upstream.ok || !upstream.body) {
+    console.error(`[speech] synthesis (${provider}) ${upstream.status}:`, (await upstream.text().catch(() => "")).slice(0, 300));
+    return c.json({ error: "Could not produce the voice. Please try again." }, 502);
+  }
+
+  return new Response(upstream.body, {
+    headers: {
+      "Content-Type": upstream.headers.get("Content-Type") || "audio/mpeg",
+      "Cache-Control": "no-store",
+      "X-Voice-Provider": provider,
+    },
+  });
+});
 
 /**
  * POST /speech/transcribe
@@ -277,6 +330,67 @@ async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vo
     seconds,
     cost: data?.usage?.cost ?? 0,
   };
+}
+
+// ─── Spoken replies (text-to-speech) ─────────────────────
+
+type TtsProvider = "cartesia" | "openrouter";
+
+/** A spoken line is a sentence or two; this leaves room for a long one. */
+const MAX_TTS_CHARS = 1000;
+
+/** Cartesia "Skylar", en-US, one of the stable voices Cartesia recommends for agents. */
+const CARTESIA_DEFAULT_VOICE = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4";
+const CARTESIA_MODEL = "sonic-3.6";
+const CARTESIA_VERSION = "2026-08-14";
+
+const OPENROUTER_DEFAULT_TTS_MODEL = "elevenlabs/eleven-flash-v2.5";
+const OPENROUTER_DEFAULT_TTS_VOICE = "sarah";
+
+/** The providers whose keys are set, best first: Cartesia when it's configured. */
+function ttsProviders(env: Env): TtsProvider[] {
+  const list: TtsProvider[] = [];
+  if (env.CARTESIA_API_KEY) list.push("cartesia");
+  if (env.OPENROUTER_API_KEY) list.push("openrouter");
+  return list;
+}
+
+function cartesiaSpeech(env: Env, text: string): Promise<Response> {
+  return fetch("https://api.cartesia.ai/tts/bytes", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.CARTESIA_API_KEY}`,
+      "Cartesia-Version": CARTESIA_VERSION,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model_id: CARTESIA_MODEL,
+      transcript: text,
+      voice: { id: env.CARTESIA_VOICE_ID || CARTESIA_DEFAULT_VOICE },
+      language: "en",
+      output_format: { container: "mp3", sample_rate: 44100, bit_rate: 128000 },
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+}
+
+function openRouterSpeech(env: Env, text: string): Promise<Response> {
+  return fetch("https://openrouter.ai/api/v1/audio/speech", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "https://superatom.ai",
+      "X-Title": "Superatom Voice Replies",
+    },
+    body: JSON.stringify({
+      model: env.OPENROUTER_TTS_MODEL || OPENROUTER_DEFAULT_TTS_MODEL,
+      input: text,
+      voice: env.OPENROUTER_TTS_VOICE || OPENROUTER_DEFAULT_TTS_VOICE,
+      response_format: "mp3",
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
 }
 
 /** Chunked — String.fromCharCode(...bytes) blows the stack on ~1 MB inputs. */
