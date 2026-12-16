@@ -6,7 +6,16 @@ import { speechUsage } from "../db/schema";
 
 const speechRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
-const MODEL = "google/chirp-3";
+/**
+ * MAI-Transcribe 2.5: as accurate as Chirp 3 on our questions, about 4x faster (0.85 s
+ * against 3.4 s) and a tenth of the price, and it takes the vocabulary as real key terms.
+ * It does not read WebM, which Chrome and Edge record: the client sends WAV, and anything
+ * MAI refuses is transcribed by Chirp 3 instead, so older clients keep working.
+ */
+const MODEL = "microsoft/mai-transcribe-2.5";
+const FALLBACK_MODEL = "google/chirp-3";
+/** MAI's limit on key terms. */
+const MAX_KEYTERMS = 1000;
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
 const MAX_VOCAB_CHARS = 2000;
 
@@ -133,12 +142,14 @@ speechRouter.post("/transcribe", async (c) => {
   let text: string;
   let seconds = 0;
   let cost = 0;
+  let model = MODEL;
 
   try {
     const res = await transcribe(c.env.OPENROUTER_API_KEY, await file.arrayBuffer(), format, vocabulary);
     text = res.text;
     seconds = res.seconds;
     cost = res.cost;
+    model = res.model;
   } catch (err: any) {
     c.executionCtx.waitUntil(logUsage(c, { userId, orgId, projectId, bytes: file.size, latencyMs: Date.now() - startedAt, ok: false }));
     console.error("[speech] transcription failed:", err?.message);
@@ -147,7 +158,7 @@ speechRouter.post("/transcribe", async (c) => {
 
   c.executionCtx.waitUntil(logUsage(c, {
     userId, orgId, projectId, bytes: file.size,
-    latencyMs: Date.now() - startedAt, seconds, cost, ok: true,
+    latencyMs: Date.now() - startedAt, seconds, cost, model, ok: true,
   }));
 
   return c.json({ text });
@@ -290,18 +301,33 @@ speechRouter.get("/usage/trends", requirePermission("analytics.view"), async (c)
 });
 
 async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vocabulary: string) {
+  const data = toBase64(audio);
+  try {
+    return await transcribeWith(apiKey, MODEL, data, format, vocabulary);
+  } catch (err: any) {
+    console.warn(`[speech] ${MODEL} failed (${format}), using ${FALLBACK_MODEL}:`, err?.message);
+    return await transcribeWith(apiKey, FALLBACK_MODEL, data, format, vocabulary);
+  }
+}
+
+async function transcribeWith(apiKey: string, model: string, data: string, format: string, vocabulary: string) {
   const body: Record<string, unknown> = {
-    model: MODEL,
-    input_audio: { data: toBase64(audio), format },
+    model,
+    input_audio: { data, format },
     // NO `language` pin — see docs/SPEECH-TO-TEXT-DESIGN.md §4.4. Auto-detect,
     // and return whatever language was spoken. Forcing "en" would make the
     // recognizer decode non-English speech AS English, producing phonetic
     // garbage rather than a translation.
   };
-  // Provider passthrough for vocabulary biasing — see §4.3. Harmless if unsupported:
-  // unknown provider options are ignored, not rejected (verified).
   if (vocabulary) {
-    body.provider = { options: { google: { prompt: `Expected vocabulary: ${vocabulary}` } } };
+    if (model === FALLBACK_MODEL) {
+      // Provider passthrough for vocabulary biasing — see §4.3. Harmless if unsupported:
+      // unknown provider options are ignored, not rejected (verified).
+      body.provider = { options: { google: { prompt: `Expected vocabulary: ${vocabulary}` } } };
+    } else {
+      const terms = [...new Set(vocabulary.split(",").map((t) => t.trim()).filter(Boolean))];
+      if (terms.length) body.keyterms = terms.slice(0, MAX_KEYTERMS);
+    }
   }
 
   const res = await fetch("https://openrouter.ai/api/v1/audio/transcriptions", {
@@ -318,17 +344,18 @@ async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vo
 
   if (!res.ok) throw new Error(`OpenRouter ${res.status}: ${(await res.text()).slice(0, 300)}`);
 
-  const data: any = await res.json();
+  const json: any = await res.json();
 
   // Integrity guard (§2.2). `usage.seconds` is present only when audio was really
   // ingested. Without this, a dropped upload reads to the user as "you said nothing."
-  const seconds = data?.usage?.seconds ?? 0;
+  const seconds = json?.usage?.seconds ?? 0;
   if (!seconds) throw new Error("audio was not ingested (no usage.seconds in response)");
 
   return {
-    text: String(data?.text ?? "").trim(),
+    model,
+    text: String(json?.text ?? "").trim(),
     seconds,
-    cost: data?.usage?.cost ?? 0,
+    cost: json?.usage?.cost ?? 0,
   };
 }
 
@@ -412,7 +439,7 @@ async function logUsage(c: any, row: any) {
   try {
     await c.get("db").insert(speechUsage).values({
       orgId: row.orgId, userId: row.userId, projectId: row.projectId,
-      model: MODEL, audioBytes: row.bytes,
+      model: row.model ?? MODEL, audioBytes: row.bytes,
       audioSeconds: row.seconds ? String(row.seconds) : null,
       cost: row.cost ? String(row.cost) : null,
       latencyMs: row.latencyMs, ok: row.ok,
