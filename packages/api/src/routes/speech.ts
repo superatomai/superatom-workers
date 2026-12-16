@@ -388,6 +388,9 @@ function openRouterSpeech(env: Env, text: string): Promise<Response> {
       input: text,
       voice: env.OPENROUTER_TTS_VOICE || OPENROUTER_DEFAULT_TTS_VOICE,
       response_format: "mp3",
+      // Replies are English. Unpinned, ElevenLabs Flash guesses the language per line and can
+      // drift on short or number-heavy ones. Unknown provider options are ignored, not rejected.
+      provider: { options: { elevenlabs: { language_code: "en" } } },
     }),
     signal: AbortSignal.timeout(20_000),
   });
