@@ -339,8 +339,8 @@ type TtsProvider = "cartesia" | "openrouter";
 /** A spoken line is a sentence or two; this leaves room for a long one. */
 const MAX_TTS_CHARS = 1000;
 
-/** Cartesia "Skylar", en-US, one of the stable voices Cartesia recommends for agents. */
-const CARTESIA_DEFAULT_VOICE = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4";
+/** Cartesia "Jessica", en: crisp and articulate, made for giving information. CARTESIA_VOICE_ID overrides it. */
+const CARTESIA_DEFAULT_VOICE = "25d7abcb-4d6d-4aca-adce-8a1c85620c8b";
 const CARTESIA_MODEL = "sonic-3.6";
 const CARTESIA_VERSION = "2026-08-14";
 
