@@ -62,7 +62,7 @@ speechRouter.get("/capabilities", (c) =>
 
 /**
  * POST /speech/synthesize
- * JSON: { text: string, provider?: "cartesia" | "mai-harper" | "mai-emily" }
+ * JSON: { text: string, provider?: "mai-harper" | "mai-emily" }
  * → audio/mpeg bytes, streamed through as the provider produces them.
  *
  * Short spoken lines only (an agent's progress line or the first sentences of an
@@ -89,8 +89,7 @@ speechRouter.post("/synthesize", async (c) => {
 
   let upstream: Response;
   try {
-    upstream = provider === "cartesia" ? await cartesiaSpeech(c.env, text)
-      : await maiSpeech(c.env, text, MAI_VOICES[provider]);
+    upstream = await maiSpeech(c.env, text, MAI_VOICES[provider]);
   } catch (err: any) {
     console.error(`[speech] synthesis (${provider}) failed:`, err?.message);
     return c.json({ error: "Could not produce the voice. Please try again." }, 502);
@@ -362,11 +361,11 @@ async function transcribeWith(apiKey: string, model: string, data: string, forma
 
 // ─── Spoken replies (text-to-speech) ─────────────────────
 
-type TtsProvider = "cartesia" | "mai-harper" | "mai-emily";
+type TtsProvider = keyof typeof MAI_VOICES;
 
 /**
  * MAI-Voice 2.1 Flash (Microsoft, via OpenRouter): $15 per million characters, about 0.9 s a
- * line. Harper is American, Emily British; both picked by ear against Cartesia Jessica.
+ * line. Harper (American) is the default, Emily (British) the other choice.
  */
 const MAI_TTS_MODEL = "microsoft/mai-voice-2.1-flash";
 const MAI_VOICES = {
@@ -377,37 +376,9 @@ const MAI_VOICES = {
 /** A spoken line is a sentence or two; this leaves room for a long one. */
 const MAX_TTS_CHARS = 1000;
 
-/** Cartesia "Jessica", en: crisp and articulate, made for giving information. CARTESIA_VOICE_ID overrides it. */
-const CARTESIA_DEFAULT_VOICE = "25d7abcb-4d6d-4aca-adce-8a1c85620c8b";
-const CARTESIA_MODEL = "sonic-3.6";
-const CARTESIA_VERSION = "2026-08-14";
-
-
-/** The providers whose keys are set, best first: Cartesia when it's configured. */
+/** The voices this deployment can produce, default first: both need only the OpenRouter key. */
 function ttsProviders(env: Env): TtsProvider[] {
-  const list: TtsProvider[] = [];
-  if (env.CARTESIA_API_KEY) list.push("cartesia");
-  if (env.OPENROUTER_API_KEY) list.push("mai-harper", "mai-emily");
-  return list;
-}
-
-function cartesiaSpeech(env: Env, text: string): Promise<Response> {
-  return fetch("https://api.cartesia.ai/tts/bytes", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.CARTESIA_API_KEY}`,
-      "Cartesia-Version": CARTESIA_VERSION,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model_id: CARTESIA_MODEL,
-      transcript: text,
-      voice: { id: env.CARTESIA_VOICE_ID || CARTESIA_DEFAULT_VOICE },
-      language: "en",
-      output_format: { container: "mp3", sample_rate: 44100, bit_rate: 128000 },
-    }),
-    signal: AbortSignal.timeout(20_000),
-  });
+  return env.OPENROUTER_API_KEY ? ["mai-harper", "mai-emily"] : [];
 }
 
 function maiSpeech(env: Env, text: string, voice: string): Promise<Response> {

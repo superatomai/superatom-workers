@@ -101,11 +101,6 @@ export type Env = {
   INSTALL_LLM_CLIENT_PREFIX?: string;
   /** Optional: sa-websocket's Broadcaster DO, notified on composition graph publish/rollback. */
   BROADCASTER?: DurableObjectNamespace;
-  // Spoken replies (text-to-speech) — POST /speech/synthesize. Each provider is
-  // offered only when its key is set; OpenRouter reuses OPENROUTER_API_KEY above.
-  CARTESIA_API_KEY?: string;
-  /** Cartesia voice id; defaults to "Skylar" (en-US). */
-  CARTESIA_VOICE_ID?: string;
 };
 
 export type AppVariables = {
