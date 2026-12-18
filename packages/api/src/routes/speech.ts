@@ -9,11 +9,14 @@ const speechRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 /**
  * MAI-Transcribe 2.5: as accurate as Chirp 3 on our questions, about 4x faster (0.85 s
  * against 3.4 s) and a tenth of the price, and it takes the vocabulary as real key terms.
- * It does not read WebM, which Chrome and Edge record, so the client converts each
- * recording to WAV first. It is the only model: Chirp 3 was a fallback and was never
- * needed, so a failed transcription is reported and the user says it again.
+ * It does not read WebM, which Chrome and Edge record, so a project with voice turned on
+ * converts each recording to WAV first. Every other project still sends what the browser
+ * recorded, as before voice, and that goes to Chirp 3 exactly as it always has. There is no fallback between
+ * them: a failed transcription is reported and the user says it again.
  */
 const MODEL = "microsoft/mai-transcribe-2.5";
+/** For everything that is not WAV (WebM, MP4, Ogg): what every project without voice sends. */
+const CHIRP_MODEL = "google/chirp-3";
 /** MAI's limit on key terms. */
 const MAX_KEYTERMS = 1000;
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
@@ -132,8 +135,6 @@ speechRouter.post("/transcribe", async (c) => {
 
   const format = toFormat(file.type);
   if (!format) return c.json({ error: `Unsupported audio type: ${file.type}` }, 400);
-  // MAI cannot read WebM, and there is no other model to send it to: refused here, without an upstream call.
-  if (format === "webm") return c.json({ error: "WebM audio is not supported. Please try again." }, 400);
   if (file.size > MAX_AUDIO_BYTES) return c.json({ error: "Audio too large" }, 400);
   if (file.size < 1024) return c.json({ text: "" });   // tapped the mic, said nothing
 
@@ -303,7 +304,7 @@ speechRouter.get("/usage/trends", requirePermission("analytics.view"), async (c)
 });
 
 async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vocabulary: string) {
-  const model = MODEL;
+  const model = format === "wav" ? MODEL : CHIRP_MODEL;
   const data = toBase64(audio);
   const body: Record<string, unknown> = {
     model,
@@ -313,7 +314,10 @@ async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vo
     // recognizer decode non-English speech AS English, producing phonetic
     // garbage rather than a translation.
   };
-  if (vocabulary) {
+  if (vocabulary && model === CHIRP_MODEL) {
+    // Chirp 3 takes the vocabulary as a prompt (§4.3); unknown options are ignored, not rejected.
+    body.provider = { options: { google: { prompt: `Expected vocabulary: ${vocabulary}` } } };
+  } else if (vocabulary) {
     const terms = [...new Set(vocabulary.split(",").map((t) => t.trim()).filter(Boolean))];
     if (terms.length) body.keyterms = terms.slice(0, MAX_KEYTERMS);
   }
