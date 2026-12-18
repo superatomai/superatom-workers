@@ -930,6 +930,11 @@ export const chatAnalytics = pgTable(
     inputTokens: integer("input_tokens").notNull(),
     outputTokens: integer("output_tokens").notNull(),
     cost: numeric("cost", { precision: 12, scale: 6 }).notNull(),
+    // What inputTokens / outputTokens / cost add up from: every model the answer called, one entry each
+    // — [{ step, phase?, model, inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?, costUsd,
+    // cost: 'billed' | 'estimated', ms? }]. An engine that sends none gets one entry made from the
+    // totals (lib/cost-breakdown.ts), so every row has one.
+    costBreakdown: jsonb("cost_breakdown"),
     latencyMs: integer("latency_ms").notNull(),
     status: analyticsStatusEnum("status").notNull(),
     errorMessage: text("error_message"),
@@ -953,6 +958,10 @@ export const chatAnalytics = pgTable(
     index("chat_analytics_org_id_idx").on(table.orgId),
     index("chat_analytics_project_id_idx").on(table.projectId),
     index("chat_analytics_created_at_idx").on(table.createdAt),
+    // A project's rows in a date range — what every summary, trend and list reads first.
+    index("chat_analytics_project_created_idx").on(table.projectId, table.createdAt),
+    // Finding rows by what their steps hold (e.g. answers a guardrail ran on: @> '[{"step":"guardrails"}]').
+    index("chat_analytics_cost_breakdown_idx").using("gin", table.costBreakdown),
     index("chat_analytics_model_idx").on(table.model),
     index("chat_analytics_status_idx").on(table.status),
     index("chat_analytics_access_hash_idx").on(table.accessHash),

@@ -1,0 +1,2 @@
+CREATE INDEX "chat_analytics_project_created_idx" ON "chat_analytics" USING btree ("project_id","created_at");--> statement-breakpoint
+CREATE INDEX "chat_analytics_cost_breakdown_idx" ON "chat_analytics" USING gin ("cost_breakdown");
