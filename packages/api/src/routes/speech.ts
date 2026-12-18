@@ -9,11 +9,11 @@ const speechRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 /**
  * MAI-Transcribe 2.5: as accurate as Chirp 3 on our questions, about 4x faster (0.85 s
  * against 3.4 s) and a tenth of the price, and it takes the vocabulary as real key terms.
- * It does not read WebM, which Chrome and Edge record: the client sends WAV, and anything
- * MAI refuses is transcribed by Chirp 3 instead, so older clients keep working.
+ * It does not read WebM, which Chrome and Edge record, so the client converts each
+ * recording to WAV first. It is the only model: Chirp 3 was a fallback and was never
+ * needed, so a failed transcription is reported and the user says it again.
  */
 const MODEL = "microsoft/mai-transcribe-2.5";
-const FALLBACK_MODEL = "google/chirp-3";
 /** MAI's limit on key terms. */
 const MAX_KEYTERMS = 1000;
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
@@ -132,6 +132,8 @@ speechRouter.post("/transcribe", async (c) => {
 
   const format = toFormat(file.type);
   if (!format) return c.json({ error: `Unsupported audio type: ${file.type}` }, 400);
+  // MAI cannot read WebM, and there is no other model to send it to: refused here, without an upstream call.
+  if (format === "webm") return c.json({ error: "WebM audio is not supported. Please try again." }, 400);
   if (file.size > MAX_AUDIO_BYTES) return c.json({ error: "Audio too large" }, 400);
   if (file.size < 1024) return c.json({ text: "" });   // tapped the mic, said nothing
 
@@ -301,16 +303,8 @@ speechRouter.get("/usage/trends", requirePermission("analytics.view"), async (c)
 });
 
 async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vocabulary: string) {
+  const model = MODEL;
   const data = toBase64(audio);
-  try {
-    return await transcribeWith(apiKey, MODEL, data, format, vocabulary);
-  } catch (err: any) {
-    console.warn(`[speech] ${MODEL} failed (${format}), using ${FALLBACK_MODEL}:`, err?.message);
-    return await transcribeWith(apiKey, FALLBACK_MODEL, data, format, vocabulary);
-  }
-}
-
-async function transcribeWith(apiKey: string, model: string, data: string, format: string, vocabulary: string) {
   const body: Record<string, unknown> = {
     model,
     input_audio: { data, format },
@@ -320,14 +314,8 @@ async function transcribeWith(apiKey: string, model: string, data: string, forma
     // garbage rather than a translation.
   };
   if (vocabulary) {
-    if (model === FALLBACK_MODEL) {
-      // Provider passthrough for vocabulary biasing — see §4.3. Harmless if unsupported:
-      // unknown provider options are ignored, not rejected (verified).
-      body.provider = { options: { google: { prompt: `Expected vocabulary: ${vocabulary}` } } };
-    } else {
-      const terms = [...new Set(vocabulary.split(",").map((t) => t.trim()).filter(Boolean))];
-      if (terms.length) body.keyterms = terms.slice(0, MAX_KEYTERMS);
-    }
+    const terms = [...new Set(vocabulary.split(",").map((t) => t.trim()).filter(Boolean))];
+    if (terms.length) body.keyterms = terms.slice(0, MAX_KEYTERMS);
   }
 
   const res = await fetch("https://openrouter.ai/api/v1/audio/transcriptions", {
