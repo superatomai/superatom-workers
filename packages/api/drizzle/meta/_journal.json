@@ -526,6 +526,13 @@
       "when": 1797580896866,
       "tag": "0074_strong_leader",
       "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1797937143984,
+      "tag": "0075_big_scourge",
+      "breakpoints": true
     }
   ]
 }

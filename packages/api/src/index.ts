@@ -9,6 +9,7 @@ import installApp from "./install/app";
 import type { Env, AppVariables } from "./types";
 
 import authRoutes from "./routes/auth";
+import preLoginRoutes from "./routes/pre-login";
 import ssoRoutes from "./routes/sso";
 import samlRoutes from "./routes/saml";
 import superAdminUsersRoutes from "./routes/super-admin-users";
@@ -47,6 +48,7 @@ import emailsRoutes from "./routes/emails";
 import emailMessagesRoutes from "./routes/email-messages";
 import emailUnsubscribeRoutes from "./routes/email-unsubscribe";
 import { processDueCampaigns } from "./lib/email-campaigns";
+import { deleteOldAttempts } from "./lib/login-lock";
 import parcelsRoutes from "./routes/parcels";
 
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -144,6 +146,7 @@ app.get("/health", (c) =>
 
 // ─── Routes ──────────────────────────────────────────────
 app.route("/auth", authRoutes);
+app.route("/auth", preLoginRoutes); // no login: org details and email check for the sign-in page
 app.route("/auth/sso", ssoRoutes);
 app.route("/auth/sso/saml", samlRoutes);
 app.route("/auth/sdk", sdkAuthRoutes);
@@ -214,6 +217,8 @@ export default {
   },
   // Cron (wrangler.toml [triggers]): scheduled announcements, and resuming stalled sends.
   scheduled(_event, env, ctx) {
-    ctx.waitUntil(processDueCampaigns(env, createDb(env.DATABASE_URL)));
+    const db = createDb(env.DATABASE_URL);
+    ctx.waitUntil(processDueCampaigns(env, db));
+    ctx.waitUntil(deleteOldAttempts(db).catch((err) => console.error("[login-lock] cleanup failed:", err)));
   },
 } satisfies ExportedHandler<Env>;

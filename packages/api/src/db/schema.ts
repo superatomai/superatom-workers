@@ -1096,6 +1096,23 @@ export const refreshTokens = pgTable(
   ]
 );
 
+// ─── Sign-in lock ────────────────────────────────────────
+
+/** Wrong passwords in a row, per email per org, and the lock they lead to (lib/login-lock.ts). */
+export const loginAttempts = pgTable(
+  "login_attempts",
+  {
+    /** The org's id, or "none" for an email in no org. */
+    scope: varchar("scope", { length: 36 }).notNull(),
+    /** Lowercase, as typed: it may be nobody's. */
+    email: varchar("email", { length: 255 }).notNull(),
+    failures: integer("failures").notNull(),
+    lastFailedAt: timestamp("last_failed_at", { withTimezone: true }).defaultNow().notNull(),
+    lockedUntil: timestamp("locked_until", { withTimezone: true }),
+  },
+  (table) => [primaryKey({ columns: [table.scope, table.email] })]
+);
+
 // ─── Answer Feedback (Feedback 1) ───────────────────────
 // Dual-write: local Postgres (authoritative) + central Neon (aggregate mirror)
 // This is the central Neon table. Local table lives in superatom-setup-code.
