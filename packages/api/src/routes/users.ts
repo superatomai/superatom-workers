@@ -9,6 +9,7 @@ import { isObjectAction, levelForActions } from "../lib/object-policy";
 import type { Database } from "../db";
 import { validatePassword } from "../lib/password-policy";
 import { orgRequiresSso } from "../lib/sso-required";
+import { clearAttempts } from "../lib/login-lock";
 import { revokeAllForUser } from "../lib/refresh-tokens";
 import { buildFiltersConfig } from "../lib/sdk-access";
 import {
@@ -1067,6 +1068,8 @@ usersRouter.post("/:userId/password", async (c) => {
   // The access token dies at the cutoff; without this the refresh cookie could
   // still mint new ones and the reset would not stick.
   await revokeAllForUser(db, userId);
+  // The new password works at once, even if the old one had been tried too often.
+  await clearAttempts(db, updated.email, [orgId]);
 
   await logAccess(db, {
     orgId,

@@ -108,6 +108,13 @@ type = "ratelimit"
 namespace_id = "2004"
 simple = { limit = 20, period = 60 }
 
+# "Is this email in this org?" before sign-in (POST /auth/check-email, /auth/login-status), per IP.
+[[unsafe.bindings]]
+name = "CHECK_EMAIL_LIMITER"
+type = "ratelimit"
+namespace_id = "2006"
+simple = { limit = 20, period = 60 }
+
 # Per-project LLM proxy keys are created through the llm-proxy worker's admin API.
 [[services]]
 binding = "LLM_PROXY"

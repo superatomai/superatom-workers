@@ -512,6 +512,27 @@
       "when": 1797249792903,
       "tag": "0072_past_morgan_stark",
       "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1797578171687,
+      "tag": "0073_unknown_patriot",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1797580896866,
+      "tag": "0074_strong_leader",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1797937143984,
+      "tag": "0075_big_scourge",
+      "breakpoints": true
     }
   ]
 }

@@ -42,6 +42,8 @@ export type Env = {
   // Voice input (speech-to-text) — see docs/SPEECH-TO-TEXT-DESIGN.md.
   OPENROUTER_API_KEY: string;
   SPEECH_RATE_LIMITER: RateLimit;
+  // POST /auth/check-email and /auth/login-status, per IP.
+  CHECK_EMAIL_LIMITER: RateLimit;
   // "true" → run the optional vocabulary-correction pass (§4.3 of the design
   // doc). Leave unset until live testing shows the recognizer-side biasing
   // (provider.options.google.prompt) is not honored.

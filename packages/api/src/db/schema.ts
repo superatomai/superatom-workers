@@ -930,6 +930,11 @@ export const chatAnalytics = pgTable(
     inputTokens: integer("input_tokens").notNull(),
     outputTokens: integer("output_tokens").notNull(),
     cost: numeric("cost", { precision: 12, scale: 6 }).notNull(),
+    // What inputTokens / outputTokens / cost add up from: every model the answer called, one entry each
+    // — [{ step, phase?, model, inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?, costUsd,
+    // cost: 'billed' | 'estimated', ms? }]. An engine that sends none gets one entry made from the
+    // totals (lib/cost-breakdown.ts), so every row has one.
+    costBreakdown: jsonb("cost_breakdown"),
     latencyMs: integer("latency_ms").notNull(),
     status: analyticsStatusEnum("status").notNull(),
     errorMessage: text("error_message"),
@@ -953,6 +958,10 @@ export const chatAnalytics = pgTable(
     index("chat_analytics_org_id_idx").on(table.orgId),
     index("chat_analytics_project_id_idx").on(table.projectId),
     index("chat_analytics_created_at_idx").on(table.createdAt),
+    // A project's rows in a date range — what every summary, trend and list reads first.
+    index("chat_analytics_project_created_idx").on(table.projectId, table.createdAt),
+    // Finding rows by what their steps hold (e.g. answers a guardrail ran on: @> '[{"step":"guardrails"}]').
+    index("chat_analytics_cost_breakdown_idx").using("gin", table.costBreakdown),
     index("chat_analytics_model_idx").on(table.model),
     index("chat_analytics_status_idx").on(table.status),
     index("chat_analytics_access_hash_idx").on(table.accessHash),
@@ -1085,6 +1094,23 @@ export const refreshTokens = pgTable(
     index("refresh_tokens_user_idx").on(table.userId),
     index("refresh_tokens_expires_idx").on(table.expiresAt),
   ]
+);
+
+// ─── Sign-in lock ────────────────────────────────────────
+
+/** Wrong passwords in a row, per email per org, and the lock they lead to (lib/login-lock.ts). */
+export const loginAttempts = pgTable(
+  "login_attempts",
+  {
+    /** The org's id, or "none" for an email in no org. */
+    scope: varchar("scope", { length: 36 }).notNull(),
+    /** Lowercase, as typed: it may be nobody's. */
+    email: varchar("email", { length: 255 }).notNull(),
+    failures: integer("failures").notNull(),
+    lastFailedAt: timestamp("last_failed_at", { withTimezone: true }).defaultNow().notNull(),
+    lockedUntil: timestamp("locked_until", { withTimezone: true }),
+  },
+  (table) => [primaryKey({ columns: [table.scope, table.email] })]
 );
 
 // ─── Answer Feedback (Feedback 1) ───────────────────────

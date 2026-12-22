@@ -5,6 +5,7 @@ import type { Env } from "../../types";
 import type { SuperAdminVariables } from "../types";
 import { validatePassword } from "../../lib/password-policy";
 import { revocationCutoff } from "../lib/session";
+import { clearAttempts } from "../../lib/login-lock";
 import { orgRequiresSso } from "../../lib/sso-required";
 import { cleanEmail, cleanName, isUniqueViolation, isUuid, orgUserPasswordHash } from "../lib/validate";
 import { builtInRoleId, recordRoleChange } from "../../lib/permissions";
@@ -251,6 +252,8 @@ orgAdmins.post("/:userId/reset-password", async (c) => {
     endSessions(db, userId),
   ]);
   if (!admin) return c.json({ error: "Org admin not found" }, 404);
+  // The new password works at once, even if the old one had been tried too often.
+  await clearAttempts(db, admin.email, [orgId]);
   return c.json({ admin });
 });
 

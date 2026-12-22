@@ -11,6 +11,7 @@ import { projectConfigsOf } from "../lib/project-configs";
 import { errorInfo, withDbRetry } from "../lib/db-retry";
 import { verifyTurnstile } from "../lib/turnstile";
 import { SSO_REQUIRED_MESSAGE, passwordLoginUsers, ssoRequiredOrgs } from "../lib/sso-required";
+import { clearAttempts, lockScope, lockedMessage, startAttempt } from "../lib/login-lock";
 import { mintAccessToken } from "../lib/access-token";
 import {
   issueRefreshToken,
@@ -64,6 +65,10 @@ function logRefreshOutcome(
 /**
  * POST /auth/login
  * Login with email/password, returns JWT
+ *
+ * Wrong password: 401 { attemptsLeft }. Too many: 429 { retryAfterSeconds }
+ * (lib/login-lock.ts). Without orgSlug the try counts in every org the email is
+ * in, and orgs where it is locked are left out.
  */
 auth.post("/login", async (c) => {
   const db = c.get("db");
@@ -95,6 +100,8 @@ auth.post("/login", async (c) => {
   // provisioning) may still hold mixed case — a case-sensitive match here
   // would silently reject a correct password.
   const normalizedEmail = email.trim().toLowerCase();
+  // Longer than any stored email, so it is nobody's.
+  if (normalizedEmail.length > 255) return c.json({ error: "Invalid email or password" }, 401);
 
   // Hash the incoming password once for comparison
   const encoder = new TextEncoder();
@@ -108,6 +115,7 @@ auth.post("/login", async (c) => {
   let userId: string | undefined;
   try {
     let matchedUsers: (typeof users.$inferSelect)[] = [];
+    let slugOrgId: string | null = null;
 
     if (orgSlug) {
       // Org-scoped lookup — email is unique per org
@@ -119,6 +127,7 @@ auth.post("/login", async (c) => {
           .limit(1)
       );
       if (!org) return c.json({ error: "Organization not found" }, 404);
+      slugOrgId = org.id;
 
       const [found] = await withDbRetry("login:user-by-email-org", () =>
         db
@@ -148,12 +157,21 @@ auth.post("/login", async (c) => {
       return c.json({ error: SSO_REQUIRED_MESSAGE, ssoRequired: true }, 403);
     }
 
-    // Filter to users whose password matches
-    const validUsers = passwordUsers.filter((u) => u.passwordHash === hashHex);
+    // Counted before the password is looked at; a right one clears it below.
+    step = "count attempt";
+    const scopes = passwordUsers.length ? passwordUsers.map((u) => lockScope(u.orgId)) : [lockScope(slugOrgId)];
+    const attempt = await startAttempt(db, normalizedEmail, scopes);
+
+    // Filter to users whose password matches, where the email is not locked
+    const validUsers = passwordUsers.filter((u) => attempt.open.has(lockScope(u.orgId)) && u.passwordHash === hashHex);
 
     if (validUsers.length === 0) {
-      return c.json({ error: "Invalid email or password" }, 401);
+      if (attempt.attemptsLeft === 0) {
+        return c.json({ error: lockedMessage(attempt.retryAfterSeconds), retryAfterSeconds: attempt.retryAfterSeconds }, 429);
+      }
+      return c.json({ error: "Invalid email or password", attemptsLeft: attempt.attemptsLeft }, 401);
     }
+    await clearAttempts(db, normalizedEmail, validUsers.map((u) => u.orgId));
 
     // Log into the first matched user; also return all their orgs
     const user = validUsers[0];

@@ -118,6 +118,13 @@ type = "ratelimit"
 namespace_id = "2005"
 simple = { limit = 20, period = 60 }
 
+# "Is this email in this org?" before sign-in (POST /auth/check-email, /auth/login-status), per IP.
+[[unsafe.bindings]]
+name = "CHECK_EMAIL_LIMITER"
+type = "ratelimit"
+namespace_id = "2007"
+simple = { limit = 20, period = 60 }
+
 # Secrets (set once, then managed via Cloudflare dashboard or wrangler):
 #   pnpm wrangler secret put DATABASE_URL --config wrangler.dev.toml
 #   pnpm wrangler secret put JWT_SECRET --config wrangler.dev.toml

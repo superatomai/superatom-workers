@@ -6,7 +6,19 @@ import { speechUsage } from "../db/schema";
 
 const speechRouter = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
-const MODEL = "google/chirp-3";
+/**
+ * MAI-Transcribe 2.5: as accurate as Chirp 3 on our questions, about 4x faster (0.85 s
+ * against 3.4 s) and a tenth of the price, and it takes the vocabulary as real key terms.
+ * It does not read WebM, which Chrome and Edge record, so a project with voice turned on
+ * converts each recording to WAV first. Every other project still sends what the browser
+ * recorded, as before voice, and that goes to Chirp 3 exactly as it always has. There is no fallback between
+ * them: a failed transcription is reported and the user says it again.
+ */
+const MODEL = "microsoft/mai-transcribe-2.5";
+/** For everything that is not WAV (WebM, MP4, Ogg): what every project without voice sends. */
+const CHIRP_MODEL = "google/chirp-3";
+/** MAI's limit on key terms. */
+const MAX_KEYTERMS = 1000;
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
 const MAX_VOCAB_CHARS = 2000;
 
@@ -43,8 +55,61 @@ speechRouter.use("*", authMiddleware);   // NOT adminOnly — every signed-in us
  * flag — the worker is the single source of truth for whether voice is configured.
  */
 speechRouter.get("/capabilities", (c) =>
-  c.json({ available: Boolean(c.env.OPENROUTER_API_KEY), maxDurationMs: 30_000 })
+  c.json({
+    available: Boolean(c.env.OPENROUTER_API_KEY),
+    maxDurationMs: 30_000,
+    // Spoken replies: the voices this deployment can produce, best first.
+    tts: { providers: ttsProviders(c.env) },
+  })
 );
+
+/**
+ * POST /speech/synthesize
+ * JSON: { text: string, provider?: "mai-harper" | "mai-emily" }
+ * → audio/mpeg bytes, streamed through as the provider produces them.
+ *
+ * Short spoken lines only (an agent's progress line or the first sentences of an
+ * answer), so the text is capped. Nothing is logged: the text can carry customer
+ * data, the same rule as transcripts (docs/SPEECH-TO-TEXT-DESIGN.md §9).
+ */
+speechRouter.post("/synthesize", async (c) => {
+  const userId = c.get("userId");
+  const providers = ttsProviders(c.env);
+  if (!providers.length) return c.json({ error: "Spoken replies are not configured on this deployment" }, 503);
+
+  // Separate key from transcription, so speaking an answer never uses up the mic's allowance.
+  const { success } = await c.env.SPEECH_RATE_LIMITER.limit({ key: `tts:${userId}` });
+  if (!success) return c.json({ error: "Too many voice requests. Wait a moment and try again." }, 429);
+
+  const body = await c.req.json().catch(() => null) as { text?: unknown; provider?: unknown } | null;
+  const text = typeof body?.text === "string" ? body.text.replace(/\s+/g, " ").trim() : "";
+  if (!text) return c.json({ error: "No text to speak" }, 400);
+  if (text.length > MAX_TTS_CHARS) return c.json({ error: `Text too long (max ${MAX_TTS_CHARS} characters)` }, 400);
+
+  const asked = typeof body?.provider === "string" ? body.provider : "";
+  if (asked && !providers.includes(asked as TtsProvider)) return c.json({ error: `Voice provider not available: ${asked}` }, 400);
+  const provider = (asked || providers[0]) as TtsProvider;
+
+  let upstream: Response;
+  try {
+    upstream = await maiSpeech(c.env, text, MAI_VOICES[provider]);
+  } catch (err: any) {
+    console.error(`[speech] synthesis (${provider}) failed:`, err?.message);
+    return c.json({ error: "Could not produce the voice. Please try again." }, 502);
+  }
+  if (!upstream.ok || !upstream.body) {
+    console.error(`[speech] synthesis (${provider}) ${upstream.status}:`, (await upstream.text().catch(() => "")).slice(0, 300));
+    return c.json({ error: "Could not produce the voice. Please try again." }, 502);
+  }
+
+  return new Response(upstream.body, {
+    headers: {
+      "Content-Type": upstream.headers.get("Content-Type") || "audio/mpeg",
+      "Cache-Control": "no-store",
+      "X-Voice-Provider": provider,
+    },
+  });
+});
 
 /**
  * POST /speech/transcribe
@@ -80,12 +145,14 @@ speechRouter.post("/transcribe", async (c) => {
   let text: string;
   let seconds = 0;
   let cost = 0;
+  let model = MODEL;
 
   try {
     const res = await transcribe(c.env.OPENROUTER_API_KEY, await file.arrayBuffer(), format, vocabulary);
     text = res.text;
     seconds = res.seconds;
     cost = res.cost;
+    model = res.model;
   } catch (err: any) {
     c.executionCtx.waitUntil(logUsage(c, { userId, orgId, projectId, bytes: file.size, latencyMs: Date.now() - startedAt, ok: false }));
     console.error("[speech] transcription failed:", err?.message);
@@ -94,7 +161,7 @@ speechRouter.post("/transcribe", async (c) => {
 
   c.executionCtx.waitUntil(logUsage(c, {
     userId, orgId, projectId, bytes: file.size,
-    latencyMs: Date.now() - startedAt, seconds, cost, ok: true,
+    latencyMs: Date.now() - startedAt, seconds, cost, model, ok: true,
   }));
 
   return c.json({ text });
@@ -237,18 +304,22 @@ speechRouter.get("/usage/trends", requirePermission("analytics.view"), async (c)
 });
 
 async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vocabulary: string) {
+  const model = format === "wav" ? MODEL : CHIRP_MODEL;
+  const data = toBase64(audio);
   const body: Record<string, unknown> = {
-    model: MODEL,
-    input_audio: { data: toBase64(audio), format },
+    model,
+    input_audio: { data, format },
     // NO `language` pin — see docs/SPEECH-TO-TEXT-DESIGN.md §4.4. Auto-detect,
     // and return whatever language was spoken. Forcing "en" would make the
     // recognizer decode non-English speech AS English, producing phonetic
     // garbage rather than a translation.
   };
-  // Provider passthrough for vocabulary biasing — see §4.3. Harmless if unsupported:
-  // unknown provider options are ignored, not rejected (verified).
-  if (vocabulary) {
+  if (vocabulary && model === CHIRP_MODEL) {
+    // Chirp 3 takes the vocabulary as a prompt (§4.3); unknown options are ignored, not rejected.
     body.provider = { options: { google: { prompt: `Expected vocabulary: ${vocabulary}` } } };
+  } else if (vocabulary) {
+    const terms = [...new Set(vocabulary.split(",").map((t) => t.trim()).filter(Boolean))];
+    if (terms.length) body.keyterms = terms.slice(0, MAX_KEYTERMS);
   }
 
   const res = await fetch("https://openrouter.ai/api/v1/audio/transcriptions", {
@@ -265,18 +336,55 @@ async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vo
 
   if (!res.ok) throw new Error(`OpenRouter ${res.status}: ${(await res.text()).slice(0, 300)}`);
 
-  const data: any = await res.json();
+  const json: any = await res.json();
 
   // Integrity guard (§2.2). `usage.seconds` is present only when audio was really
   // ingested. Without this, a dropped upload reads to the user as "you said nothing."
-  const seconds = data?.usage?.seconds ?? 0;
+  const seconds = json?.usage?.seconds ?? 0;
   if (!seconds) throw new Error("audio was not ingested (no usage.seconds in response)");
 
   return {
-    text: String(data?.text ?? "").trim(),
+    model,
+    text: String(json?.text ?? "").trim(),
     seconds,
-    cost: data?.usage?.cost ?? 0,
+    cost: json?.usage?.cost ?? 0,
   };
+}
+
+// ─── Spoken replies (text-to-speech) ─────────────────────
+
+type TtsProvider = keyof typeof MAI_VOICES;
+
+/**
+ * MAI-Voice 2.1 Flash (Microsoft, via OpenRouter): $15 per million characters, about 0.9 s a
+ * line. Harper (American) is the default, Emily (British) the other choice.
+ */
+const MAI_TTS_MODEL = "microsoft/mai-voice-2.1-flash";
+const MAI_VOICES = {
+  "mai-harper": "en-US-Harper:MAI-Voice-2.1-Flash",
+  "mai-emily": "en-GB-Emily:MAI-Voice-2.1-Flash",
+} as const;
+
+/** A spoken line is a sentence or two; this leaves room for a long one. */
+const MAX_TTS_CHARS = 1000;
+
+/** The voices this deployment can produce, default first: both need only the OpenRouter key. */
+function ttsProviders(env: Env): TtsProvider[] {
+  return env.OPENROUTER_API_KEY ? ["mai-harper", "mai-emily"] : [];
+}
+
+function maiSpeech(env: Env, text: string, voice: string): Promise<Response> {
+  return fetch("https://openrouter.ai/api/v1/audio/speech", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "https://superatom.ai",
+      "X-Title": "Superatom Voice Replies",
+    },
+    body: JSON.stringify({ model: MAI_TTS_MODEL, input: text, voice, response_format: "mp3" }),
+    signal: AbortSignal.timeout(20_000),
+  });
 }
 
 /** Chunked — String.fromCharCode(...bytes) blows the stack on ~1 MB inputs. */
@@ -295,7 +403,7 @@ async function logUsage(c: any, row: any) {
   try {
     await c.get("db").insert(speechUsage).values({
       orgId: row.orgId, userId: row.userId, projectId: row.projectId,
-      model: MODEL, audioBytes: row.bytes,
+      model: row.model ?? MODEL, audioBytes: row.bytes,
       audioSeconds: row.seconds ? String(row.seconds) : null,
       cost: row.cost ? String(row.cost) : null,
       latencyMs: row.latencyMs, ok: row.ok,

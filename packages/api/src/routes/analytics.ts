@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { eq, and, sql, desc, gt, gte, lte, count, sum, avg, getTableColumns } from "drizzle-orm";
-import { accessConfigs, chatAnalytics, projects } from "../db/schema";
+import { accessConfigs, chatAnalytics, organizations, projects } from "../db/schema";
 import { typeCondition, statusCondition, attachmentCountSql, projectOrgSql } from "../lib/analytics-filters";
+import { costBreakdownOf } from "../lib/cost-breakdown";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, requirePermission, scopedOrgId } from "../middleware/auth";
 
@@ -44,6 +45,9 @@ analyticsRouter.post("/analytics/chat", async (c) => {
     inputTokens: number;
     outputTokens: number;
     cost: string; // numeric as string for precision
+    // What the totals above add up from: every model the answer called (lib/cost-breakdown.ts).
+    // Optional: an SDK that predates it sends none, and the totals are stored as one step.
+    costBreakdown?: unknown;
     latencyMs: number;
     status: "success" | "error" | "aborted" | "used";
     // Workflow only: the visit's own id, a UUID the SDK makes. The first event with it
@@ -115,6 +119,9 @@ analyticsRouter.post("/analytics/chat", async (c) => {
     inputTokens: body.inputTokens,
     outputTokens: body.outputTokens,
     cost: body.cost,
+    costBreakdown: costBreakdownOf(body.costBreakdown, {
+      type, model: body.model, inputTokens: body.inputTokens, outputTokens: body.outputTokens, cost: body.cost,
+    }),
     latencyMs: body.latencyMs,
     status: body.status,
     errorMessage: body.errorMessage || null,
@@ -152,6 +159,7 @@ analyticsRouter.post("/analytics/chat", async (c) => {
         inputTokens: values.inputTokens,
         outputTokens: values.outputTokens,
         cost: values.cost,
+        costBreakdown: values.costBreakdown,
       },
       // Never backwards: an update that arrives late covers less time than the one saved.
       setWhere: and(...sameVisit, lte(chatAnalytics.latencyMs, body.latencyMs)),
@@ -282,8 +290,9 @@ function parseScopeParams(c: any) {
 
 /**
  * GET /analytics/chat/summary?type=&orgId=&projectId=&from=&to=
- * Aggregated summary: total queries, total cost, avg latency, model breakdown
- * (admin only). Same `type` semantics as GET /analytics/chat above.
+ * Aggregated summary: total queries, total cost, avg latency, model breakdown,
+ * step breakdown (the cost and tokens of each step: answer agent, narrator,
+ * guardrails, …), project breakdown and org breakdown (admin only). Same `type` semantics as GET /analytics/chat above.
  */
 analyticsRouter.get("/analytics/chat/summary", authMiddleware, requirePermission("analytics.view"), async (c) => {
   const db = c.get("db");
@@ -336,6 +345,68 @@ analyticsRouter.get("/analytics/chat/summary", authMiddleware, requirePermission
     .groupBy(chatAnalytics.model)
     .orderBy(desc(count()));
 
+  // Per-step breakdown: every model the answers called (cost_breakdown, lib/cost-breakdown.ts), added
+  // up by step — the answer agent, the narrator, the guardrails before / after answering, … Each row's
+  // steps sum to its own totals, so these sum to `overall`.
+  const steps = db
+    .select({ s: sql`jsonb_array_elements(${chatAnalytics.costBreakdown})`.as("s") })
+    .from(chatAnalytics)
+    .where(and(where, sql`jsonb_typeof(${chatAnalytics.costBreakdown}) = 'array'`))
+    .as("steps");
+  const stepName = sql<string>`${steps.s}->>'step'`;
+  const stepPhase = sql<string | null>`${steps.s}->>'phase'`;
+  const stepBreakdown = await db
+    .select({
+      step: stepName,
+      phase: stepPhase,
+      calls: count(),
+      totalCost: sql<string>`sum((${steps.s}->>'costUsd')::numeric)`,
+      // The part of totalCost the provider billed; the rest was priced from tokens.
+      billedCost: sql<string>`coalesce(sum((${steps.s}->>'costUsd')::numeric) filter (where ${steps.s}->>'cost' = 'billed'), 0)`,
+      totalInputTokens: sql<string>`sum((${steps.s}->>'inputTokens')::bigint)`,
+      totalOutputTokens: sql<string>`sum((${steps.s}->>'outputTokens')::bigint)`,
+      totalCacheReadTokens: sql<string>`coalesce(sum((${steps.s}->>'cacheReadTokens')::bigint), 0)`,
+      totalCacheWriteTokens: sql<string>`coalesce(sum((${steps.s}->>'cacheWriteTokens')::bigint), 0)`,
+    })
+    .from(steps)
+    .groupBy(stepName, stepPhase)
+    .orderBy(desc(sql`sum((${steps.s}->>'costUsd')::numeric)`));
+
+  // Per-project breakdown: how much usage each project has.
+  const projectBreakdown = await db
+    .select({
+      projectId: chatAnalytics.projectId,
+      projectName: projects.name,
+      orgId: projectOrgSql,
+      queryCount: count(),
+      totalCost: sum(chatAnalytics.cost),
+      avgLatencyMs: avg(chatAnalytics.latencyMs),
+      totalInputTokens: sum(chatAnalytics.inputTokens),
+      totalOutputTokens: sum(chatAnalytics.outputTokens),
+    })
+    .from(chatAnalytics)
+    .leftJoin(projects, eq(projects.id, chatAnalytics.projectId))
+    .where(where)
+    .groupBy(chatAnalytics.projectId, projects.name, projectOrgSql)
+    .orderBy(desc(sum(chatAnalytics.cost)));
+
+  // Per-org breakdown, by the project's own org as every filter here uses. Only a super admin
+  // sees more than one org: anyone else is scoped to theirs by scopedOrgId.
+  const orgBreakdown = await db
+    .select({
+      orgId: projectOrgSql,
+      orgName: organizations.name,
+      queryCount: count(),
+      totalCost: sum(chatAnalytics.cost),
+      totalInputTokens: sum(chatAnalytics.inputTokens),
+      totalOutputTokens: sum(chatAnalytics.outputTokens),
+    })
+    .from(chatAnalytics)
+    .leftJoin(organizations, eq(organizations.id, projectOrgSql))
+    .where(where)
+    .groupBy(projectOrgSql, organizations.name)
+    .orderBy(desc(sum(chatAnalytics.cost)));
+
   // Per-user breakdown
   const userBreakdown = await db
     .select({
@@ -353,6 +424,9 @@ analyticsRouter.get("/analytics/chat/summary", authMiddleware, requirePermission
   return c.json({
     overall,
     modelBreakdown,
+    stepBreakdown,
+    projectBreakdown,
+    orgBreakdown,
     userBreakdown,
     typeBreakdown,
   });
