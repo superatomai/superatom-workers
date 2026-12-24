@@ -198,13 +198,15 @@ export async function disableProxyClient(env: Env, clientId: string): Promise<bo
 /**
  * Creates the project's LLM proxy client and returns its key (shown nowhere, sent only to the VM).
  * `mayRotate`: this project's own install token created the client earlier (an install that failed) — safe to rotate.
+ * `org`: the client uses this org's own OpenRouter key; llm-proxy makes that key on the org's first install.
  * Budget 0 means unlimited, which llm-proxy spells null (0 would block every call).
  */
 export async function issueProxyKey(
   env: Env,
   clientId: string,
   budgetCents: number,
-  mayRotate: boolean
+  mayRotate: boolean,
+  org: { id: string; name: string }
 ): Promise<{ proxyKey: string; created: boolean }> {
   if (env.INSTALL_LLM_PROXY_MODE === "dummy") {
     const rand = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -212,7 +214,14 @@ export async function issueProxyKey(
   }
   const budget = budgetCents > 0 ? budgetCents : null;
 
-  const created = await proxyAdmin(env, "", { clientId, budgetCents: budget });
+  // Dev and prod share one llm-proxy, so a dev org is prefixed too: disabling it must never stop a prod org.
+  const prefix = env.INSTALL_LLM_CLIENT_PREFIX ?? "";
+  const created = await proxyAdmin(env, "", {
+    clientId,
+    budgetCents: budget,
+    orgId: `${prefix}${org.id}`,
+    orgName: `${prefix}${org.name}`,
+  });
   if (created.status === 201) {
     const { proxyKey } = (await created.json()) as { proxyKey?: string };
     if (proxyKey) return { proxyKey, created: true };

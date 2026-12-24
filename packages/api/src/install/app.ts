@@ -97,6 +97,7 @@ async function usableToken(db: Database, rawToken: unknown) {
       pinnedVersion: projects.pinnedVersion,
       orgId: organizations.id,
       orgSlug: organizations.slug,
+      orgName: organizations.name,
     })
     .from(installTokens)
     .innerJoin(projects, eq(projects.id, installTokens.projectId))
@@ -268,7 +269,10 @@ install.post("/api/redeem", async (c) => {
   // Before any mutation: a project with nothing published must not consume the token.
   const release = await currentRelease(db, row.projectId, row.pinnedVersion);
   const sha = await latestCommit(c.env);
-  const { proxyKey, created } = await issueProxyKey(c.env, clientId, row.llmBudgetCents, !!ownClient);
+  const { proxyKey, created } = await issueProxyKey(c.env, clientId, row.llmBudgetCents, !!ownClient, {
+    id: row.orgId,
+    name: row.orgName,
+  });
   // Kept here too, so an engine can ask for it instead of holding it. Failing to keep it must not fail the install.
   await saveAiKey(c.env, db, row.projectId, proxyKey, row.createdBy ?? null).catch((err) => console.error("[install] could not save the AI key:", err));
   if (created) {
