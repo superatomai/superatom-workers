@@ -6,6 +6,7 @@ import type { SuperAdminVariables } from "../types";
 import { DEFAULT_DESIGN_SYSTEM } from "../../routes/projects";
 // Same generator/hash the websocket worker validates against — one key format.
 import { generateApiKey, getKeyPrefix, hashApiKey } from "../../../../websocket/src/api-keys/service";
+import { EFFORTS, effortOf, isEffort } from "../../lib/efforts";
 import { assignBaseline, readBaseline } from "../../lib/baseline";
 import { cleanName, codeBranchError, isUniqueViolation, isUuid, projectSlugError } from "../lib/validate";
 import { branchExists } from "../../install/lib";
@@ -91,6 +92,7 @@ orgProjects.get("/details", async (c) => {
   const db = c.var.db;
   const mine = await db.select({
     id: projects.id, model: projects.answerModel, analyticsModel: projects.analyticsModel,
+    effort: projects.answerEffort, analyticsEffort: projects.analyticsEffort,
     engineFeatures: projects.engineFeatures, engineFeaturesAt: projects.engineFeaturesAt,
   }).from(projects).where(eq(projects.orgId, c.var.org.id));
   const ids = mine.map((p) => p.id);
@@ -107,6 +109,8 @@ orgProjects.get("/details", async (c) => {
       aiKey: key ? { set: true, last4: key.last4, setBy: key.setBy, setAt: key.setAt } : { set: false },
       model: p.model ?? null,
       analyticsModel: p.analyticsModel ?? null,
+      effort: effortOf(p.effort),
+      analyticsEffort: effortOf(p.analyticsEffort),
       installTokens: tokens.filter((t) => t.projectId === p.id).map(({ projectId: _p, ...t }) => ({ ...t, status: installTokenStatus(t) })),
       features: viewOf(features.get(p.id) ?? {}, p.engineFeatures
         ? { features: p.engineFeatures, reportedAt: p.engineFeaturesAt instanceof Date ? p.engineFeaturesAt.toISOString() : String(p.engineFeaturesAt ?? "") }
@@ -382,20 +386,24 @@ orgProjects.delete("/:projectId/ai-key", async (c) => {
   return c.json({ ok: true });
 });
 
-/** GET /api/orgs/:orgId/projects/:projectId/model — the answer and analytics models of this project, or null. */
+/** GET /api/orgs/:orgId/projects/:projectId/model — the answer and analytics models of this project and how hard each thinks, or null. */
 orgProjects.get("/:projectId/model", async (c) => {
   const project = await findProject(c, c.req.param("projectId"));
   if (!project) return c.json({ error: "Project not found" }, 404);
-  const [row] = await c.var.db.select({ model: projects.answerModel, analyticsModel: projects.analyticsModel }).from(projects).where(eq(projects.id, project.id)).limit(1);
-  return c.json({ model: row?.model ?? null, analyticsModel: row?.analyticsModel ?? null });
+  const [row] = await c.var.db.select({ model: projects.answerModel, analyticsModel: projects.analyticsModel, effort: projects.answerEffort, analyticsEffort: projects.analyticsEffort }).from(projects).where(eq(projects.id, project.id)).limit(1);
+  return c.json({ model: row?.model ?? null, analyticsModel: row?.analyticsModel ?? null, effort: effortOf(row?.effort), analyticsEffort: effortOf(row?.analyticsEffort), efforts: EFFORTS });
 });
 
-/** PUT /api/orgs/:orgId/projects/:projectId/model {model?, analyticsModel?} — each one on the platform's list, null for the engine's own, left out to keep. */
+/**
+ * PUT /api/orgs/:orgId/projects/:projectId/model {model?, analyticsModel?, effort?, analyticsEffort?} — a model on
+ * the platform's list or null for the engine's own; an effort (lib/efforts.ts) or null for the model's default;
+ * each left out to keep.
+ */
 orgProjects.put("/:projectId/model", async (c) => {
   const project = await findProject(c, c.req.param("projectId"));
   if (!project) return c.json({ error: "Project not found" }, 404);
-  const body = await c.req.json<{ model?: unknown; analyticsModel?: unknown }>().catch(() => null);
-  const set: { answerModel?: string | null; analyticsModel?: string | null } = {};
+  const body = await c.req.json<{ model?: unknown; analyticsModel?: unknown; effort?: unknown; analyticsEffort?: unknown }>().catch(() => null);
+  const set: { answerModel?: string | null; analyticsModel?: string | null; answerEffort?: string | null; analyticsEffort?: string | null } = {};
   for (const [key, column] of [["model", "answerModel"], ["analyticsModel", "analyticsModel"]] as const) {
     const value = body?.[key];
     if (value === undefined) continue;
@@ -404,6 +412,12 @@ orgProjects.put("/:projectId/model", async (c) => {
       const [on] = await c.var.db.select({ id: aiModels.id }).from(aiModels).where(and(eq(aiModels.id, value), eq(aiModels.enabled, true))).limit(1);
       if (!on) return c.json({ error: "That model is not on the list" }, 400);
     }
+    set[column] = value;
+  }
+  for (const [key, column] of [["effort", "answerEffort"], ["analyticsEffort", "analyticsEffort"]] as const) {
+    const value = body?.[key];
+    if (value === undefined) continue;
+    if (value !== null && !isEffort(value)) return c.json({ error: `${key} must be one of ${EFFORTS.join(", ")}, or null` }, 400);
     set[column] = value;
   }
   if (!Object.keys(set).length) return c.json({ error: "Nothing to change" }, 400);

@@ -205,7 +205,7 @@ describe("what the engine reads", () => {
     await choose(rows, SAM, "gpt-6-sol");
     const res = await ask(rows, "GET", "/engine", engine(MY_KEY));
     assert.equal(res.status, 200);
-    assert.deepEqual(res.body, { projectModel: "gpt-6-luna", users: { [SAM]: "gpt-6-sol" }, projectAnalyticsModel: null, analyticsUsers: {} });
+    assert.deepEqual(res.body, { projectModel: "gpt-6-luna", users: { [SAM]: "gpt-6-sol" }, projectAnalyticsModel: null, analyticsUsers: {}, projectEffort: null, projectAnalyticsEffort: null });
     assert.equal(res.cache, "no-store");
   });
 
@@ -213,7 +213,18 @@ describe("what the engine reads", () => {
     const rows = project();
     rows.project_user_models = [{ projectId: MINE, userId: SAM, model: "retired" }];
     rows.projects[0].answerModel = "retired";
-    assert.deepEqual((await ask(rows, "GET", "/engine", engine(MY_KEY))).body, { projectModel: null, users: {}, projectAnalyticsModel: null, analyticsUsers: {} });
+    assert.deepEqual((await ask(rows, "GET", "/engine", engine(MY_KEY))).body, { projectModel: null, users: {}, projectAnalyticsModel: null, analyticsUsers: {}, projectEffort: null, projectAnalyticsEffort: null });
+  });
+
+  it("how hard each agent thinks, as the project has it set; a value off the list reads as not set", async () => {
+    const rows = project();
+    rows.projects[0].answerEffort = "low";
+    rows.projects[0].analyticsEffort = "high";
+    const set = (await ask(rows, "GET", "/engine", engine(MY_KEY))).body;
+    assert.equal(set.projectEffort, "low");
+    assert.equal(set.projectAnalyticsEffort, "high");
+    rows.projects[0].answerEffort = "turbo";
+    assert.equal((await ask(rows, "GET", "/engine", engine(MY_KEY))).body.projectEffort, null);
   });
 
   it("refuses the shared token, another project's key, a revoked key and no credential", async () => {

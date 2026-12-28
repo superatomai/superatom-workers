@@ -254,6 +254,9 @@ export const projects = pgTable(
     answerModel: varchar("answer_model", { length: 100 }),
     // The same for the analytics agent, the one that explores the data in depth; null = the engine's own.
     analyticsModel: varchar("analytics_model", { length: 100 }),
+    // How hard each of those two thinks (lib/efforts.ts); null = the model's own default.
+    answerEffort: varchar("answer_effort", { length: 16 }),
+    analyticsEffort: varchar("analytics_effort", { length: 16 }),
     // The features (lib/features.ts) this project's engine last said its code has, and when; null = never said.
     engineFeatures: jsonb("engine_features").$type<string[]>(),
     engineFeaturesAt: timestamp("engine_features_at", { withTimezone: true }),

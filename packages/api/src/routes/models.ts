@@ -13,6 +13,7 @@ import { aiModels, projectUserModels, projects, users } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authenticateRequest } from "../middleware/auth";
 import { actorOf, logAccess } from "../lib/access-log";
+import { effortOf } from "../lib/efforts";
 import { engineFor } from "../lib/engine-auth";
 import type { AppContext } from "../lib/project-access";
 import { notifyPrograms } from "../lib/programs/notify";
@@ -51,7 +52,7 @@ router.get("/", async (c) => {
   const who = await manager(c, projectId);
   if (!who.ok) return c.json({ error: who.error }, who.status);
   const db = c.get("db");
-  const [project] = await db.select({ model: projects.answerModel, analytics: projects.analyticsModel }).from(projects).where(eq(projects.id, projectId)).limit(1);
+  const [project] = await db.select({ model: projects.answerModel, analytics: projects.analyticsModel, effort: projects.answerEffort, analyticsEffort: projects.analyticsEffort }).from(projects).where(eq(projects.id, projectId)).limit(1);
   const set = await db.select({ userId: projectUserModels.userId, model: projectUserModels.model, analytics: projectUserModels.analyticsModel }).from(projectUserModels).where(eq(projectUserModels.projectId, projectId));
   return c.json({
     models: await available(c),
@@ -59,6 +60,9 @@ router.get("/", async (c) => {
     users: Object.fromEntries(set.flatMap((r) => (r.model ? [[r.userId, r.model]] : []))),
     projectAnalyticsModel: project?.analytics ?? null,
     analyticsUsers: Object.fromEntries(set.flatMap((r) => (r.analytics ? [[r.userId, r.analytics]] : []))),
+    // Set by super admins, for the whole project; shown here, not changed here.
+    projectEffort: effortOf(project?.effort),
+    projectAnalyticsEffort: effortOf(project?.analyticsEffort),
   });
 });
 
@@ -72,7 +76,7 @@ router.get("/engine", async (c) => {
   if (engine.via !== "key") return c.json({ error: "Needs the project's own key" }, 403);
   const db = c.get("db");
   const on = new Set((await db.select({ id: aiModels.id }).from(aiModels).where(eq(aiModels.enabled, true))).map((m) => m.id));
-  const [project] = await db.select({ model: projects.answerModel, analytics: projects.analyticsModel }).from(projects).where(eq(projects.id, projectId)).limit(1);
+  const [project] = await db.select({ model: projects.answerModel, analytics: projects.analyticsModel, effort: projects.answerEffort, analyticsEffort: projects.analyticsEffort }).from(projects).where(eq(projects.id, projectId)).limit(1);
   const set = await db.select({ userId: projectUserModels.userId, model: projectUserModels.model, analytics: projectUserModels.analyticsModel }).from(projectUserModels).where(eq(projectUserModels.projectId, projectId));
   const live = (m: string | null | undefined) => (m && on.has(m) ? m : null);
   const per = (pick: (r: (typeof set)[number]) => string | null) =>
@@ -84,6 +88,9 @@ router.get("/engine", async (c) => {
     users: per((r) => r.model),
     projectAnalyticsModel: live(project?.analytics),
     analyticsUsers: per((r) => r.analytics),
+    // How hard each agent thinks, for the whole project; null = the model's default. An engine from before reads past them.
+    projectEffort: effortOf(project?.effort),
+    projectAnalyticsEffort: effortOf(project?.analyticsEffort),
   });
 });
 
