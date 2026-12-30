@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { eq, and, count, inArray, isNull, or } from "drizzle-orm";
+import { eq, and, count, inArray, isNull, or, type SQL } from "drizzle-orm";
 import { projects, apps, objects, projectMembers, rolePermissions, roles, users, userProjectAccessConfigs } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, requirePermission, hasFixed, hasProjectPermission, orgScopeGuard, projectPermissions } from "../middleware/auth";
@@ -8,6 +8,7 @@ import { allowedProjects, projectAllowed, scopeOfRequest, scopeOfUser } from "..
 import { ADMIN_ROLES, builtInRoleId, mayGrantRole, resolveRole } from "../lib/permissions";
 import { BUILT_IN_PROJECT_ROLES, findProjectRole, mayReceiveProject, permissionsOfRole, projectRoleHolders, projectRolesOf, requiredProjectRole } from "../lib/project-roles";
 import { RESERVED_KEYS, checkedPermissions, keyFrom } from "./roles";
+import { configWithPlatforms, platformOf, readPlatforms, shownOn } from "../lib/platforms";
 import { writeTogether } from "../lib/write-together";
 import { actorOf, logAccess } from "../lib/access-log";
 import { notifyAccess } from "../lib/access/notify";
@@ -136,20 +137,24 @@ projectsRouter.post("/", requirePermission("project.create"), async (c) => {
 });
 
 /**
- * GET /orgs/:orgId/projects
+ * GET /orgs/:orgId/projects[?platform=web|mobile]
  * The org's projects within the caller's project scope (all of them for an
  * Owner, a super admin, or anyone whose scope is "all"), each with the
  * caller's `actions` on it, so the platform shows only the buttons they may use.
  * Access for every project is read in one round of queries (projectsAccess).
+ * With `platform`, without the projects hidden there (lib/platforms.ts).
  */
 projectsRouter.get("/", async (c) => {
   const db = c.get("db");
   const orgId = c.req.param("orgId")!;
+  const asked = platformOf(c.req.query("platform"));
+  if (!asked.ok) return c.json({ error: asked.error }, 400);
 
-  const orgProjects = await db
+  const orgProjects = (await db
     .select()
     .from(projects)
-    .where(eq(projects.orgId, orgId));
+    .where(eq(projects.orgId, orgId)))
+    .filter((p) => shownOn(p.config, asked.platform));
 
   const scope = await scopeOfRequest(c);
   const allowed = scope ? await allowedProjects(db, scope) : null;
@@ -205,17 +210,18 @@ projectsRouter.get("/:projectId", async (c) => {
 
 /**
  * PUT /orgs/:orgId/projects/:projectId
- * Update project
+ * Update project. `config` replaces the whole config; `platforms`
+ * ({ web?, mobile? }) changes only where the project is listed.
  */
 projectsRouter.put("/:projectId", async (c) => {
   const db = c.get("db");
   const orgId = c.req.param("orgId")!;
   const projectId = c.req.param("projectId");
-  const body = await c.req.json<{ name?: string; slug?: string; description?: string; icon?: string | null; designSystem?: Record<string, unknown>; config?: Record<string, unknown> }>();
+  const body = await c.req.json<{ name?: string; slug?: string; description?: string; icon?: string | null; designSystem?: Record<string, unknown>; config?: Record<string, unknown>; platforms?: unknown }>();
 
   // The design system is design.edit's; the rest needs the right to rename it.
   const access = await accessFor(c, projectId);
-  const editsProject = ["name", "slug", "description", "icon", "config"].some((k) => (body as any)[k] !== undefined);
+  const editsProject = ["name", "slug", "description", "icon", "config", "platforms"].some((k) => (body as any)[k] !== undefined);
   if (editsProject && !powersOf(c, access).canRename) {
     return c.json({ error: "Not permitted to change this project" }, 403);
   }
@@ -231,7 +237,7 @@ projectsRouter.put("/:projectId", async (c) => {
     description?: string;
     icon?: string | null;
     designSystem?: Record<string, unknown>;
-    config?: Record<string, unknown>;
+    config?: Record<string, unknown> | SQL;
     updatedAt: Date;
   } = { updatedAt: new Date() };
 
@@ -262,6 +268,11 @@ projectsRouter.put("/:projectId", async (c) => {
   }
   if (body.designSystem !== undefined) updates.designSystem = body.designSystem;
   if (body.config !== undefined) updates.config = body.config;
+  if (body.platforms !== undefined) {
+    const platforms = readPlatforms(body.platforms);
+    if (!platforms) return c.json({ error: "platforms must be { web?: boolean, mobile?: boolean }" }, 400);
+    updates.config = configWithPlatforms(platforms, body.config);
+  }
 
   const [updated] = await db
     .update(projects)
