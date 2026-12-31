@@ -53,3 +53,24 @@ export function projectDeleteSteps(db: Database, env: Env, orgId: string, projec
     },
   };
 }
+
+/** Everything a project keeps in the source-files bucket, each under {prefix}{projectId}/. */
+const PROJECT_PREFIXES = ["sources/", "chat-attachments/", "agent-outputs/", "chat-answer-data/"];
+
+/**
+ * A deleted project's stored files. Its `files` rows go with the project (cascade), so the
+ * sweep never sees them: the objects are removed here, by prefix, a thousand at a time.
+ */
+export async function deleteProjectObjects(bucket: R2Bucket, projectId: string): Promise<number> {
+  let removed = 0;
+  for (const prefix of PROJECT_PREFIXES) {
+    let cursor: string | undefined;
+    do {
+      const page = await bucket.list({ prefix: `${prefix}${projectId}/`, cursor, limit: 1000 });
+      if (page.objects.length) await bucket.delete(page.objects.map((o) => o.key));
+      removed += page.objects.length;
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+  return removed;
+}

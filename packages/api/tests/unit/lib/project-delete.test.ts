@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { deleteProject, type ProjectDeleteSteps } from "../../../src/lib/project-delete";
+import { deleteProject, deleteProjectObjects, type ProjectDeleteSteps } from "../../../src/lib/project-delete";
 import { disableProxyClient } from "../../../src/install/lib";
 import type { Env } from "../../../src/types";
 
@@ -62,5 +62,27 @@ describe("disableProxyClient", () => {
   });
   it("skips the proxy in dummy mode (dev)", async () => {
     assert.equal(await disableProxyClient({ INSTALL_LLM_PROXY_MODE: "dummy" } as Env, "x"), true);
+  });
+});
+
+describe("a deleted project's stored files", () => {
+  it("every object under the project's folders goes, page by page; other projects' stay", async () => {
+    const P = "11111111-1111-4111-8111-111111111111";
+    const keys = new Set([
+      ...Array.from({ length: 2500 }, (_, i) => `chat-answer-data/${P}/u/t/${i}.json`),
+      `sources/${P}/x/stock.xlsx`, `chat-attachments/${P}/a/u/x/f.pdf`, `agent-outputs/${P}/u/x/list.xlsx`,
+      `sources/other-project/x/stock.xlsx`,
+    ]);
+    const bucket = {
+      list: async ({ prefix, cursor, limit }: { prefix: string; cursor?: string; limit: number }) => {
+        // Like R2's, the cursor marks a place by key, so deleting what was listed does not skip any.
+        const all = [...keys].filter((k) => k.startsWith(prefix) && (!cursor || k > cursor)).sort();
+        const page = all.slice(0, limit);
+        return { objects: page.map((key) => ({ key })), truncated: all.length > limit, cursor: page.at(-1) };
+      },
+      delete: async (ks: string[]) => { for (const k of ks) keys.delete(k); },
+    };
+    assert.equal(await deleteProjectObjects(bucket as any, P), 2503);
+    assert.deepEqual([...keys], ["sources/other-project/x/stock.xlsx"]);
   });
 });

@@ -49,6 +49,7 @@ import emailMessagesRoutes from "./routes/email-messages";
 import emailUnsubscribeRoutes from "./routes/email-unsubscribe";
 import { processDueCampaigns } from "./lib/email-campaigns";
 import { deleteOldAttempts } from "./lib/login-lock";
+import { sweepFiles } from "./lib/files-sweep";
 import parcelsRoutes from "./routes/parcels";
 
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -215,10 +216,11 @@ export default {
     }
     return app.fetch(request, env, ctx);
   },
-  // Cron (wrangler.toml [triggers]): scheduled announcements, and resuming stalled sends.
+  // Cron (wrangler.toml [triggers]): scheduled announcements, resuming stalled sends, and the files clean-up.
   scheduled(_event, env, ctx) {
     const db = createDb(env.DATABASE_URL);
     ctx.waitUntil(processDueCampaigns(env, db));
     ctx.waitUntil(deleteOldAttempts(db).catch((err) => console.error("[login-lock] cleanup failed:", err)));
+    ctx.waitUntil(sweepFiles(env, db).catch((err) => console.error("[files-sweep] failed:", err)));
   },
 } satisfies ExportedHandler<Env>;

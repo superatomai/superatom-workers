@@ -3,7 +3,7 @@ import { eq, and, count, inArray, isNull, or, type SQL } from "drizzle-orm";
 import { projectEnvironmentEnum, projects, apps, objects, projectMembers, rolePermissions, roles, users, userProjectAccessConfigs } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, requirePermission, hasFixed, hasProjectPermission, orgScopeGuard, projectPermissions } from "../middleware/auth";
-import { deleteProject, projectDeleteSteps } from "../lib/project-delete";
+import { deleteProject, projectDeleteSteps, deleteProjectObjects } from "../lib/project-delete";
 import { allowedProjects, projectAllowed, scopeOfRequest, scopeOfUser } from "../lib/project-scope";
 import { ADMIN_ROLES, builtInRoleId, mayGrantRole, resolveRole } from "../lib/permissions";
 import { BUILT_IN_PROJECT_ROLES, findProjectRole, mayReceiveProject, permissionsOfRole, projectRoleHolders, projectRolesOf, requiredProjectRole } from "../lib/project-roles";
@@ -321,6 +321,12 @@ projectsRouter.delete("/:projectId", async (c) => {
     return c.json({ error: `Could not disable LLM proxy client '${result.clientId}'; the project was not deleted. Retry.` }, 502);
   }
 
+  // Its files in R2 (data sources, attachments, delivered files, answers' data), after the reply.
+  c.executionCtx.waitUntil(
+    deleteProjectObjects(c.env.R2_SOURCE_FILES, projectId)
+      .then((n) => console.log(`[project-delete] ${projectId}: ${n} stored file(s) removed`))
+      .catch((err) => console.error(`[project-delete] ${projectId}: stored files not removed:`, err)),
+  );
   return c.json({ message: "Project deleted" });
 });
 
