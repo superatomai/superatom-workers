@@ -540,6 +540,13 @@
       "when": 1798454952720,
       "tag": "0076_colorful_reptil",
       "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1798696633720,
+      "tag": "0077_naive_lizard",
+      "breakpoints": true
     }
   ]
 }

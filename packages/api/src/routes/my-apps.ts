@@ -18,6 +18,7 @@ function shape(a: AppAccess, names?: ReadonlyMap<string, string>) {
   return {
     ...a.app,
     projectName: a.projectName,
+    projectEnvironment: a.projectEnvironment,
     status: a.object.status,
     ownerId: a.object.ownerId,
     ...(names && { ownerName: (a.object.ownerId && names.get(a.object.ownerId)) ?? null }),

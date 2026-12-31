@@ -79,6 +79,7 @@ export function withOwnedProjects(caller: Caller, projectObjects: readonly ({ ow
 export type AppAccess = {
   app: AppRow;
   projectName: string;
+  projectEnvironment: typeof projects.$inferSelect.environment;
   orgId: string;
   object: ObjectRow;
   /** Null: the caller may not even view it (or it is another organization's). */
@@ -90,7 +91,7 @@ export type AppAccess = {
 export async function appAccess(db: Database, caller: Caller, appId: string): Promise<AppAccess | null> {
   if (!UUID.test(appId)) return null;
   const [row] = await db
-    .select({ app: apps, projectName: projects.name, orgId: projects.orgId, defaultAppId: organizations.defaultAppId })
+    .select({ app: apps, projectName: projects.name, projectEnvironment: projects.environment, orgId: projects.orgId, defaultAppId: organizations.defaultAppId })
     .from(apps)
     .innerJoin(projects, eq(projects.id, apps.projectId))
     .innerJoin(organizations, eq(organizations.id, projects.orgId))
@@ -111,6 +112,7 @@ export async function appAccess(db: Database, caller: Caller, appId: string): Pr
   return {
     app: row.app,
     projectName: row.projectName,
+    projectEnvironment: row.projectEnvironment,
     orgId: row.orgId,
     object,
     level: levelForActions(actions),
@@ -126,7 +128,7 @@ export async function appAccess(db: Database, caller: Caller, appId: string): Pr
 export async function accessibleApps(db: Database, caller: Caller, projectId?: string): Promise<AppAccess[]> {
   if (!caller.orgId) return [];
   const rows = await db
-    .select({ app: apps, projectName: projects.name, orgId: projects.orgId })
+    .select({ app: apps, projectName: projects.name, projectEnvironment: projects.environment, orgId: projects.orgId })
     .from(apps)
     .innerJoin(projects, eq(projects.id, apps.projectId))
     .where(
@@ -164,7 +166,7 @@ export async function accessibleApps(db: Database, caller: Caller, projectId?: s
     const actions = appActions(who, r.app, r.orgId, object,
       ids.flatMap((id) => grants.get(id) ?? []), ids.flatMap((id) => denied.get(id) ?? []), org?.defaultAppId ?? null, inScope);
     const level = levelForActions(actions);
-    if (level) out.push({ app: r.app, projectName: r.projectName, orgId: r.orgId, object, level, actions });
+    if (level) out.push({ app: r.app, projectName: r.projectName, projectEnvironment: r.projectEnvironment, orgId: r.orgId, object, level, actions });
   }
   return out;
 }

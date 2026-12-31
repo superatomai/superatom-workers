@@ -24,6 +24,8 @@ import { relations, sql } from "drizzle-orm";
 
 export const userRoleEnum = pgEnum("user_role", ["super_admin", "org_admin", "member"]);
 
+export const projectEnvironmentEnum = pgEnum("project_environment", ["prod", "dev"]);
+
 export const appTypeEnum = pgEnum("app_type", [
   "dashboard",
   "app",
@@ -245,6 +247,8 @@ export const projects = pgTable(
     icon: text("icon"),
     designSystem: jsonb("design_system"),
     config: jsonb("config"),
+    // What the project is for; null = not set.
+    environment: projectEnvironmentEnum("environment"),
     // Which superatom-setup-code branch the publish script builds for this project.
     // A build input, not a delivery one: the VM pulls an image, never a git ref.
     codeBranch: varchar("code_branch", { length: 255 }).notNull().default("main"),

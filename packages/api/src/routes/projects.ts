@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { eq, and, count, inArray, isNull, or, type SQL } from "drizzle-orm";
-import { projects, apps, objects, projectMembers, rolePermissions, roles, users, userProjectAccessConfigs } from "../db/schema";
+import { projectEnvironmentEnum, projects, apps, objects, projectMembers, rolePermissions, roles, users, userProjectAccessConfigs } from "../db/schema";
 import type { Env, AppVariables } from "../types";
 import { authMiddleware, requirePermission, hasFixed, hasProjectPermission, orgScopeGuard, projectPermissions } from "../middleware/auth";
 import { deleteProject, projectDeleteSteps } from "../lib/project-delete";
@@ -33,6 +33,8 @@ projectsRouter.get("*", authMiddleware, orgScopeGuard);
 projectsRouter.post("*", authMiddleware, requirePermission("platform.access"), orgScopeGuard);
 projectsRouter.put("*", authMiddleware, requirePermission("platform.access"), orgScopeGuard);
 projectsRouter.delete("*", authMiddleware, requirePermission("platform.access"), orgScopeGuard);
+
+type ProjectEnvironment = (typeof projectEnvironmentEnum.enumValues)[number];
 
 type ProjectsContext = Context<{ Bindings: Env; Variables: AppVariables }>;
 
@@ -217,11 +219,11 @@ projectsRouter.put("/:projectId", async (c) => {
   const db = c.get("db");
   const orgId = c.req.param("orgId")!;
   const projectId = c.req.param("projectId");
-  const body = await c.req.json<{ name?: string; slug?: string; description?: string; icon?: string | null; designSystem?: Record<string, unknown>; config?: Record<string, unknown>; platforms?: unknown }>();
+  const body = await c.req.json<{ name?: string; slug?: string; description?: string; icon?: string | null; designSystem?: Record<string, unknown>; config?: Record<string, unknown>; platforms?: unknown; environment?: ProjectEnvironment | null }>();
 
   // The design system is design.edit's; the rest needs the right to rename it.
   const access = await accessFor(c, projectId);
-  const editsProject = ["name", "slug", "description", "icon", "config", "platforms"].some((k) => (body as any)[k] !== undefined);
+  const editsProject = ["name", "slug", "description", "icon", "config", "platforms", "environment"].some((k) => (body as any)[k] !== undefined);
   if (editsProject && !powersOf(c, access).canRename) {
     return c.json({ error: "Not permitted to change this project" }, 403);
   }
@@ -238,6 +240,7 @@ projectsRouter.put("/:projectId", async (c) => {
     icon?: string | null;
     designSystem?: Record<string, unknown>;
     config?: Record<string, unknown> | SQL;
+    environment?: ProjectEnvironment | null;
     updatedAt: Date;
   } = { updatedAt: new Date() };
 
@@ -267,6 +270,13 @@ projectsRouter.put("/:projectId", async (c) => {
     updates.icon = body.icon;
   }
   if (body.designSystem !== undefined) updates.designSystem = body.designSystem;
+  if (body.environment !== undefined) {
+    // null clears it.
+    if (body.environment !== null && !projectEnvironmentEnum.enumValues.includes(body.environment)) {
+      return c.json({ error: `environment must be one of: ${projectEnvironmentEnum.enumValues.join(", ")}, or null` }, 400);
+    }
+    updates.environment = body.environment;
+  }
   if (body.config !== undefined) updates.config = body.config;
   if (body.platforms !== undefined) {
     const platforms = readPlatforms(body.platforms);
