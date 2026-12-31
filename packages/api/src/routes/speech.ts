@@ -65,7 +65,7 @@ speechRouter.get("/capabilities", (c) =>
 
 /**
  * POST /speech/synthesize
- * JSON: { text: string, provider?: "mai-harper" | "mai-emily" }
+ * JSON: { text: string, provider?: "mai-harper" | "mai-emily" | "eleven-jessica" }
  * → audio/mpeg bytes, streamed through as the provider produces them.
  *
  * Short spoken lines only (an agent's progress line or the first sentences of an
@@ -92,7 +92,7 @@ speechRouter.post("/synthesize", async (c) => {
 
   let upstream: Response;
   try {
-    upstream = await maiSpeech(c.env, text, MAI_VOICES[provider]);
+    upstream = await synthesize(c.env, text, provider);
   } catch (err: any) {
     console.error(`[speech] synthesis (${provider}) failed:`, err?.message);
     return c.json({ error: "Could not produce the voice. Please try again." }, 502);
@@ -353,27 +353,33 @@ async function transcribe(apiKey: string, audio: ArrayBuffer, format: string, vo
 
 // ─── Spoken replies (text-to-speech) ─────────────────────
 
-type TtsProvider = keyof typeof MAI_VOICES;
+type TtsProvider = keyof typeof TTS_VOICES;
 
 /**
- * MAI-Voice 2.1 Flash (Microsoft, via OpenRouter): $15 per million characters, about 0.9 s a
- * line. Harper (American) is the default, Emily (British) the other choice.
+ * The voices, all through OpenRouter, in menu order; the first is the default.
+ * MAI-Voice 2.1 Flash (Microsoft): $15 per million characters, about 0.9 s a line.
+ * ElevenLabs Flash v2.5: $40 per million characters. Its language is pinned: unpinned it
+ * guesses per line and can drift on short or number-heavy ones.
  */
-const MAI_TTS_MODEL = "microsoft/mai-voice-2.1-flash";
-const MAI_VOICES = {
-  "mai-harper": "en-US-Harper:MAI-Voice-2.1-Flash",
-  "mai-emily": "en-GB-Emily:MAI-Voice-2.1-Flash",
+const TTS_VOICES = {
+  "mai-harper": { model: "microsoft/mai-voice-2.1-flash", voice: "en-US-Harper:MAI-Voice-2.1-Flash" },
+  "mai-emily": { model: "microsoft/mai-voice-2.1-flash", voice: "en-GB-Emily:MAI-Voice-2.1-Flash" },
+  "eleven-jessica": {
+    model: "elevenlabs/eleven-flash-v2.5",
+    voice: "jessica",
+    provider: { options: { elevenlabs: { language_code: "en" } } },
+  },
 } as const;
 
 /** A spoken line is a sentence or two; this leaves room for a long one. */
 const MAX_TTS_CHARS = 1000;
 
-/** The voices this deployment can produce, default first: both need only the OpenRouter key. */
+/** The voices this deployment can produce, default first: all need only the OpenRouter key. */
 function ttsProviders(env: Env): TtsProvider[] {
-  return env.OPENROUTER_API_KEY ? ["mai-harper", "mai-emily"] : [];
+  return env.OPENROUTER_API_KEY ? (Object.keys(TTS_VOICES) as TtsProvider[]) : [];
 }
 
-function maiSpeech(env: Env, text: string, voice: string): Promise<Response> {
+function synthesize(env: Env, text: string, provider: TtsProvider): Promise<Response> {
   return fetch("https://openrouter.ai/api/v1/audio/speech", {
     method: "POST",
     headers: {
@@ -382,7 +388,7 @@ function maiSpeech(env: Env, text: string, voice: string): Promise<Response> {
       "HTTP-Referer": "https://superatom.ai",
       "X-Title": "Superatom Voice Replies",
     },
-    body: JSON.stringify({ model: MAI_TTS_MODEL, input: text, voice, response_format: "mp3" }),
+    body: JSON.stringify({ ...TTS_VOICES[provider], input: text, response_format: "mp3" }),
     signal: AbortSignal.timeout(20_000),
   });
 }
